@@ -110,7 +110,7 @@ def _operation_context(
             clear_conversation_turn(data_dir, "codex", session_id)
             return operation_reply_context({"status": "rejected", "message": "宿主未提供用户轮次，请打开记忆面板续办。"})
         os.environ["MARCH7_HOME"] = str(data_dir)
-        if request is not None and request.action == "remember":
+        if turn_id and not operation:
             if mcp_env is None:
                 mcp_env = codex_config.mcp_environment(codex_config.read_settings(codex_config.default_config_path()))
             _apply_model_env(mcp_env or {})
@@ -124,10 +124,8 @@ def _operation_context(
                 return operation_reply_context({"status": "rejected", "message": "工作目录和当前会话的项目不一致，请核对目录或新开会话。"})
             result = handle_user_command(
                 store, prompt, project_id=project.project_id, session_id=session_id, host="codex", event_id=turn_id,
-                offer_dialogue=True,
+                offer_dialogue=True, enable_remember=True,
             )
-            if request is not None and request.action == "remember":
-                store.mark_ingested(session_id, turn_id)
         return operation_reply_context(result) if result is not None else ""
     except (OSError, RuntimeError, AttributeError, TypeError, ValueError, sqlite3.Error):
         _LOGGER.exception("Codex 原生记忆操作未完成")

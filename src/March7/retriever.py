@@ -25,7 +25,10 @@ T17（M3 实验变量）：本文件末尾新增 `ResidencyState` —— Cyrene 
 from __future__ import annotations
 
 import logging
+import sqlite3
+import threading
 from collections.abc import Callable
+from concurrent.futures import Future
 from dataclasses import dataclass
 from functools import partial
 
@@ -44,6 +47,11 @@ RECALL_STATUSES = {"active", "aging"}  # archived/superseded/merged 不参与召
 
 # FTS5 / vec0 各路取的候选数（蓝图 §3.3 规定的 "top-20"）——单测里改它可验证管线
 CHANNEL_LIMIT = 20
+
+# DSH 原生桥总预算 4 秒，留出启动、词面查找及回显时间。
+LOOKUP_VECTOR_TIMEOUT_SECONDS = 2.0
+_LOOKUP_EMBEDDER = LazyEmbedder()
+_LOOKUP_SLOT = threading.Lock()
 
 # ---------------------------------------------------------------------------
 # scope 过滤（S3 / ADR-0039 决策 2、3、4）
@@ -107,6 +115,76 @@ def _lexical_relevance(query: str, min_shared: int) -> Callable[[Memory], bool]:
         return bool(shared) and (shared == tokens or len(shared) >= min_shared)
 
     return matches
+
+
+@dataclass(frozen=True, slots=True)
+class LookupMatches:
+    memories: list[Memory]
+    mode: str
+
+
+def _encode_lookup(query: str) -> tuple[list[float] | None, str]:
+    """最多一项在途编码。超时后后台只可能结束编码，无法再读库或执行处置。"""
+    slot = _LOOKUP_SLOT
+    if not slot.acquire(blocking=False):
+        return None, "busy"
+    result: Future[list[float]] = Future()
+
+    def encode() -> None:
+        try:
+            result.set_result(_LOOKUP_EMBEDDER.embed_one(query))
+        except Exception as exc:
+            result.set_exception(exc)
+            logger.warning("主动查找编码失败：%s", type(exc).__name__)
+        finally:
+            slot.release()
+
+    worker = threading.Thread(target=encode, daemon=True)
+    try:
+        worker.start()
+    except RuntimeError:
+        slot.release()
+        raise
+    try:
+        return result.result(timeout=LOOKUP_VECTOR_TIMEOUT_SECONDS), "hybrid"
+    except TimeoutError:
+        return None, "timeout"
+    except Exception:
+        return None, "unavailable"
+
+
+def lookup_read_only(store: MemoryStore, query: str, eligible_ids: set[str]) -> LookupMatches:
+    """沿用主动召回的词证据、RRF 和距离门槛，不更新访问次数或状态。"""
+    if not eligible_ids or not query.strip():
+        return LookupMatches([], "lexical")
+    available = store.lookup_vector_ids() & eligible_ids
+    if available:
+        embedding, mode = _encode_lookup(query)
+    else:
+        embedding, mode = None, "unavailable"
+
+    def eligible(memory: Memory) -> bool:
+        return memory.id in eligible_ids
+
+    if embedding is not None:
+        try:
+            vector = store.vector_search(
+                embedding, limit=CHANNEL_LIMIT, eligible=eligible,
+                max_distance=ACTIVE_RECALL_MAX_L2, read_only=True,
+            )
+        except (RuntimeError, ValueError, sqlite3.Error) as exc:
+            logger.warning("主动查找向量索引不可用：%s", type(exc).__name__)
+            mode = "unavailable"
+        else:
+            lexical = store.fts_search(query, limit=CHANNEL_LIMIT, eligible=eligible, read_only=True)
+            matches = rrf_fuse(lexical, vector, top_k=CHANNEL_LIMIT)
+            if matches:
+                return LookupMatches(matches, "partial" if available != eligible_ids else mode)
+    relevant = _lexical_relevance(query, AUTO_RECALL_MIN_SHARED)
+    lexical = store.fts_search_any(
+        query, limit=CHANNEL_LIMIT, eligible=lambda memory: eligible(memory) and relevant(memory), read_only=True,
+    )
+    return LookupMatches(lexical, "partial" if mode == "hybrid" and available != eligible_ids else mode)
 
 
 @dataclass(frozen=True, slots=True)

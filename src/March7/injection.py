@@ -349,6 +349,11 @@ def format_recall_context(memories: list[Any]) -> str:
     return format_recall_context_detailed(memories, label_by_scope=True).text
 
 
+def format_management_memory(memory: Any) -> str:
+    """管理结果在条目标题中提供范围，正文沿用围栏、脱敏和单条裁剪。"""
+    return format_recall_context_detailed([memory]).text
+
+
 def format_recall_context_detailed(
     memories: list[Any],
     *,

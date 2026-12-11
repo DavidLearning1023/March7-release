@@ -40,6 +40,7 @@ import os
 import re
 import sys
 from dataclasses import dataclass
+from functools import wraps
 from pathlib import Path
 from typing import Any
 
@@ -52,7 +53,7 @@ from March7.control.panel_launcher import PANEL_TOOL_DESCRIPTION, open_chat_pane
 from March7.conflict import ConflictChecker
 from March7.embedder import Embedder, LazyEmbedder
 from March7.export import export_json, export_markdown
-from March7.judge import Judge, process_transcript
+from March7.judge import Judge, RememberDecision, RememberWrite, process_transcript
 from March7.llm import LLMClient
 from March7.l0_profile import ProfileStore
 from March7.retriever import ACTIVE_RECALL_MAX_L2, Retriever, scope_allows
@@ -345,6 +346,25 @@ def March7_write(
     在此之前工具面的手动补记**恒写 `global`** ⇒ 同一条事实经钩子记是 `project:...`、
     经工具面记是 `global`，用户看到的是"两条一样的记忆，一条在哪都能查到"。
     """
+    return _manual_write(
+        transcript, conversation_id, host, source_session_id, source_message_id, source_revision,
+        require_proof=os.environ.get(ENV_REQUIRE_DSH_SOURCE) == "1",
+    )
+
+
+def _manual_write(
+    transcript: str, conversation_id: str, host: str, source_session_id: str | None = None,
+    source_message_id: str | None = None, source_revision: str | None = None, *, require_proof: bool,
+) -> WriteResult:
+    if require_proof and (host != "dsh" or not source_message_id):
+        # 兼容已入库原文的只读重试。这里不跑 Judge，也不改变记录或来源。
+        literal = transcript.strip().removeprefix("用户：").strip()
+        if literal and any(
+            memory.source_conversation_id == conversation_id and memory.source_quote == literal
+            for memory in _engine().store.visible_memories(_call_project_id())
+        ):
+            return WriteResult()
+        raise ToolError("宁可漏记，不可误记：工具不能替用户提供原话。请由用户在聊天中明确给出要补记或更正的内容，由宿主处理。")
     # 先摸一下引擎：只为了把"起不来"变成可读错误（真因见 `_engine` 的 docstring）。
     # `_build_engine()` 是进程内单例，这次调用不会多付一次装配成本。
     engine = _engine()
@@ -353,7 +373,7 @@ def March7_write(
         raise ToolError("当前目录的项目身份有会话冲突，已暂停补记。请核对工作目录或明确指定项目。")
     project_id = project.project_id
     attested_text = None
-    if os.environ.get(ENV_REQUIRE_DSH_SOURCE) == "1":
+    if require_proof:
         session_id = source_session_id or conversation_id
         if host != "dsh" or conversation_id != session_id or not source_message_id or source_revision:
             raise ToolError("DSH 补记需要宿主原生会话 ID、用户消息 ID 和完整的用户原话。")
@@ -372,7 +392,14 @@ def March7_write(
         source_revision=source_revision,
         project_id=project_id,
         **({"attested_text": attested_text} if attested_text is not None else {}),
+        verbatim=require_proof,
     )
+
+
+@wraps(March7_write)
+def _mcp_write(*args: Any, **kwargs: Any) -> WriteResult:
+    """模型传入的转写必须和宿主登记的来源相符。"""
+    return _manual_write(*args, **kwargs, require_proof=True)
 
 
 def write_with_context(
@@ -386,6 +413,8 @@ def write_with_context(
     context: str | None = None,
     project_id: str | None = None,
     attested_text: str | None = None,
+    remember: RememberWrite | None = None,
+    verbatim: bool = False,
 ) -> WriteResult:
     """`March7_write` 的**完整形态**：额外接受会话上文与项目身份（`ADR-0049`）。
 
@@ -445,6 +474,8 @@ def write_with_context(
             mark_session,
             mark_message[:24],
         )
+        if remember is not None:
+            remember.already_processed = True
         return WriteResult()
 
     if not transcript.strip():
@@ -468,6 +499,8 @@ def write_with_context(
         context=context,
         project_id=project_id,
         **({"attested_text": attested_text} if attested_text is not None else {}),
+        **({"remember": remember} if remember is not None else {}),
+        **({"verbatim": True} if verbatim else {}),
     )
     # LLM 失败**不打水位线** ⇒ 下一轮（或下一次手动调用）自动重试。
     # 与 stop.py 同一判据：失败 ≠ 无需记录，前者要能重来。
@@ -476,6 +509,11 @@ def write_with_context(
     if result.written_count:
         engine.store.refresh_maintenance_safely()
     return result
+
+
+def recognize_native_remember(prompt: str) -> RememberDecision:
+    """复用宿主当前绑定的 Judge，识别用户明确的补记意图。"""
+    return _build_engine().judge.recognize_remember(prompt)
 
 
 def last_extraction_failed() -> bool:
@@ -557,6 +595,16 @@ def March7_profile(
         except ValueError as exc:
             raise _as_tool_error(exc) from exc
     raise ToolError(f"未知的 profile action：{action!r}——只支持 'get' 与 'update'。")
+
+
+@wraps(March7_profile)
+def _mcp_profile(
+    action: str, updates: dict[str, str] | None = None, source_quote: str | None = None,
+) -> L0Profile:
+    """模型不能用工具自填的引文修改画像。"""
+    if action == "update":
+        raise ToolError("宁可漏记，不可误记：画像更新需要宿主收到用户原话，请在聊天中说出完整事实。")
+    return March7_profile(action, updates, source_quote)
 
 
 def March7_search(keyword: str) -> list[Memory]:
@@ -808,6 +856,14 @@ def March7_resolve(conflict_id: str, resolution: str) -> Conflict | dict[str, An
         raise ToolError("冲突消解当前不可用（引擎处于降级形态）：本工具暂不可用。") from exc
 
 
+@wraps(March7_resolve)
+def _mcp_resolve(conflict_id: str, resolution: str) -> Conflict | dict[str, Any]:
+    """模型可核对和预览，状态变更由用户授权。"""
+    if resolution != "preview_erase" and resolution not in _MAINTENANCE_OPTIONS:
+        raise ToolError("改变记忆状态需要用户明确指定。请用聊天中的纠正、归档或整理确认操作。")
+    return March7_resolve(conflict_id, resolution)
+
+
 def March7_export(format: str = "md", inline: bool = False) -> ExportResult:
     """全部记忆导出成人类可读文件（Export all memories）——透明化叙事。
 
@@ -916,8 +972,8 @@ def March7_open_panel() -> str:
 # 工具描述：中文 + 英文双语（宿主模型可能英文思考，用户是中文使用者）。
 _TOOL_DESCRIPTIONS: dict[str, str] = {
     "March7_write": (
-        "兼容的手动补记工具。若本轮提供【March7 操作结果】，直接转述实际结果，勿重复写入。"
-        "补记只接受用户明确要求和用户原话。禁止猜测来源、编造原话或把未写入说成已记。\n"
+        "兼容的手动补记工具，只接受 DSH 已登记且完整匹配的原生消息。其他宿主由用户入站执行。"
+        "已有【March7 操作结果】时按实际结果回答。指定记忆的改写由宿主执行，勿用补记代替。\n"
         "Write this turn's transcript into long-term memory "
         "(Judge admission pipeline: prefer missing over wrong)."
     ),
@@ -928,9 +984,8 @@ _TOOL_DESCRIPTIONS: dict[str, str] = {
         "returns condensed facts plus the user's original wording."
     ),
     "March7_profile": (
-        "读取或更新 L0 用户画像（action='get' / 'update'）。"
-        "更新必须带 source_quote（用户原话）——AI 推断的信息永远进不了画像。\n"
-        "Read or update the L0 user profile. Updates require source_quote "
+        "读取 L0 用户画像（action='get'）。更新由宿主接收用户原话后执行。\n"
+        "Read the L0 user profile. Unverified caller-supplied quotations cannot update it. "
         "(the user's own words) - AI inferences never enter the profile."
     ),
     "March7_search": (
@@ -953,14 +1008,12 @@ _TOOL_DESCRIPTIONS: dict[str, str] = {
         "逐条展示真实计划和 confirmation_code，请用户在同一聊天带草稿编号明确确认或取消。"
         "用户要求预览或改方案时先核对，跨条件的取舍按用户明确的保留与归档选择拟计划。"
         "勿代用户执行，勿用终端、SQL 或换库文件做整理和撤销。"
-        "历史用途为对一条冲突做四分类裁决（unrelated / context_difference / "
-        "preference_evolution / direct_conflict）；失效记忆标 superseded/merged。"
+        "改变条目状态由用户在原生会话确认，模型工具不能直接裁决。"
         "resolution='preview_erase' 只生成预览。收到本轮宿主预览入口后，"
         "conflict_id 传含 context 与 selector 的 JSON 对象，selector 是单条可见记忆 ID。"
         "展示真实目标，让用户在同一聊天另发「确认删除」或「取消删除」，勿展示内部标识。"
         "旧客户端直接传 ID 列表走原预览方式。禁止未经授权裁决。\n"
-        "Adjudicate a conflict into one of four classes; outdated memories are "
-        "marked superseded/merged, never deleted."
+        "Review memories and propose previews. State changes require the user's own action."
     ),
     "March7_export": (
         "把全部记忆导出成人类可读文件（透明化叙事）。默认只返回路径与条数；"
@@ -984,6 +1037,9 @@ def register_tools(mcp: MCPServer) -> None:
     Args:
         mcp: MCP v2 的 `MCPServer` 实例。
     """
+    March7_write = _mcp_write
+    March7_profile = _mcp_profile
+    March7_resolve = _mcp_resolve
     mcp.add_tool(
         March7_write, name="March7_write", description=_TOOL_DESCRIPTIONS["March7_write"]
     )
@@ -1029,6 +1085,8 @@ mcp = MCPServer(
         "user explicitly states and recalls it on demand."
         "\n用户想检查记忆、整理重复或看撤销方案时，调用 March7_resolve 的 maintenance 系列操作。"
         "已有本轮实际结果时直接转述。传本轮原生 context 后可在聊天核对并取得用户明确确认。"
+        "指定记忆的改写看本轮已纠正回执。没给出回执时，可请用户给出编号和完整新内容。"
+        "勿用补记、冲突裁决、归档或擦除代替改写。"
         f"\n{PANEL_TOOL_DESCRIPTION}"
     ),
 )

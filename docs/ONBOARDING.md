@@ -1,19 +1,18 @@
 # 安装 March7 测试版
 
 想先看怎么用，可打开[用户手册](../用户手册.html)。想让你自己的 AI 助手代装，把 `AI-SETUP.md` 交给它。
-
 ## 0. 先确认你的机器在表里
 
 | 平台 | 支持 | 说明 |
 |---|---|---|
-| Windows 10 / 11 **x64** | ✅ 本机宿主已验证 | 无 NVIDIA 冷装待验 |
+| Windows 10 / 11 **x64 + NVIDIA** | 本机宿主已验证 | 当前公开测试包的主要使用环境 |
+| Windows 10 / 11 **x64 无 NVIDIA** | 端到端冷装待验 | 隔离客机通过预检，首次编码遇到崩溃 |
 | macOS Apple Silicon | 原生冷装与引擎已验证 | macOS 15 ARM64、uv 管理的 Python 3.12。实际桌面宿主待验 |
 | macOS Intel | 当前包**装不上** | 锁文件缺少匹配的 PyTorch 安装包 |
 | Linux x86_64 | 未验证 | 适配延后 |
 | Windows ARM / 32 位 | ❌ | 无轮子 |
 
-没有合适的独立显卡时会使用 CPU。首次加载和写入耗时因电脑而异。
-还需 **约 8 GB 磁盘**、一个 **OpenAI 兼容** API key 和所选宿主应用。干净 Windows x64 请先装[微软 Visual C++ 运行库 x64](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist/)，PyTorch 的 CPU 路径也需要它。
+需 **约 8 GB 磁盘**、**OpenAI 兼容** API key 和所选宿主应用。干净 Windows x64 请先装[微软 Visual C++ 运行库 x64](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist/)，PyTorch 的 CPU 路径也需要它。
 
 ## 1. 拿到代码 + 装依赖（5–15 分钟）
 
@@ -22,14 +21,13 @@
 | **一个 zip 文件**（`March7-0.1.0-public-….zip`，从 Releases 下载） | **先新建一个空文件夹**（例如 `C:\March7`），再把 zip 解压进去——**zip 内没有顶层文件夹**，直接「解压到当前文件夹」会把整包文件铺在桌面或下载目录。路径不含中文和空格，然后 `cd` 进去 |
 | GitHub 仓库 | `git clone https://github.com/DavidLearning1023/March7-release.git March7 && cd March7` |
 
-Apple Silicon 探针可用 `ditto -x -k "March7-0.1.0.zip" "./March7"` 解压，以保留中文路径。
-在解压目录运行下方命令。Apple Silicon 使用 `uv sync --locked --managed-python --python 3.12`，确保所选 Python 可加载 SQLite 扩展。
+在解压目录运行下方命令。Apple Silicon 可用 `ditto -x -k "<公开包.zip>" "./March7"` 保留中文路径，并用 `uv sync --locked --managed-python --python 3.12` 确保 Python 可加载 SQLite 扩展。
 
 ```bash
 uv sync --locked --python 3.12
 ```
 
-首次下载依赖和模型权重的时间取决于网络。完成后看安装基础、完整写读依赖和各目标盘的可用空间：
+首次下载依赖和模型权重的时间取决于网络。装完运行预检查看完整写读依赖和磁盘空间。
 
 ```bash
 uv run python scripts/doctor.py --preflight
@@ -104,15 +102,17 @@ uv run python -m March7.control list
 
 | 想做的事 | 怎么做 |
 |---|---|
-| 补记与查找 | 说「帮我记住，我用蓝册记录演练步骤」，再说「帮我查一下蓝册」并核对原话 |
+| 补记与查找 | 用自己的话在一条消息里说清要记的完整事实，核对当轮写入结果，再按关键词查找原话 |
 | **看"为什么没记住"** | `uv run python -m March7.control why --last` |
 | 打开面板 | 说「开启 March7 记忆面板」，或双击库旁的 `March7 记忆面板.cmd` |
-| 纠错或归档 | 查找后说「把这条改成……」或「把这条记忆归档」。多个候选时指明第几条 |
+| 纠错或归档 | 查找后可说「把第 2 条改成『完整的新事实』」或按条目编号指定。纠正以当轮回执为准，旧版进历史 |
 | 永久删除 | 查找后说「忘掉这条」，核对预览，再另发「确认删除」或「取消删除」 |
 | 核对操作 | 说「查看擦除回执」「看看记忆库现在怎么样」或「导出我的记忆」 |
 | 验证"换工具还记得" | 见 `docs/HOST-MATRIX.md`。**Codex** 装 `hosts/codex/install.py` |
 
 ## 6.5 想装到别的宿主
+
+更新时，把新版解压到独立目录并装好依赖，先核对原库与备份。WorkBuddy 和 Codex 用新版安装器执行 `--apply --reuse --data-dir "<原库目录>"`，DSH 用原档位更新并传同一个 `--data-dir`。核对各宿主原模型配置，完全重启后用 `March7_status` 或面板核对绑定。
 
 - **Codex**：按 `hosts/codex/install.py --apply` 安装并在宿主审阅入站钩子。已有绑定可用 `--panel-only` 刷新，按需查看 `--chain-existing-notify`。受限时在面板续办。
 - **DeepSeek Harness**：按[接入说明](../hosts/dsh/README.md)重新应用实际使用的档位。默认 `profile` 加载对话入口，`none` 可走面板；已有 WorkBuddy 则用原绑定库重跑安装器刷新钩子与技能，完全退出宿主再重开。

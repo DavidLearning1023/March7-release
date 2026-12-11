@@ -86,6 +86,9 @@ export function apply(ctx, config) {
         env: { ...process.env, ...modelEnv, PYTHONUTF8: '1', ...(dataDir ? { MARCH7_HOME: dataDir } : {}) },
       })
       const out = (result && typeof result.stdout === 'string' ? result.stdout : '').trim()
+      // 纠正预览必须完整保留每条拟改内容和确认提示。
+      const correctionPreview = 'operation:batch-correction:'
+      if (out.startsWith(correctionPreview)) return 'operation:' + out.slice(correctionPreview.length)
       return out.slice(0, out.startsWith('operation:') ? 4000 : MAX_INJECTED_CHARS)
     } catch {
       return ''
@@ -113,8 +116,8 @@ export function apply(ctx, config) {
         results.set(agent, output.slice('operation:'.length))
       } else if ((output === 'ok' || output.startsWith('ok:')) && message.id) {
         sourceHints.set(agent, `【March7 对话管理】纠错和删除由原生用户消息触发。`
-          + `用户要纠错或删除却没有操作结果时，可请用户先查目标，再说「把这条改成『新事实』」`
-          + `或「忘掉这条」。也可以打开记忆面板续办。以当轮实际结果为准。\n`
+          + `改写没有操作结果时，可请用户查出编号并给出完整的新内容；以「已纠正」为完成凭据。`
+          + `不要用补记、冲突裁决或擦除代替改写。删除可由用户说「忘掉这条」进入预览。\n`
           + `【March7 补记来源】仅在用户明确要求补记时使用其完整原话，`
           + `conversation_id=${header.id}，source_message_id=${message.id}。审阅较早消息时用其原有来源。`
           + (output.startsWith('ok:') ? '\n' + output.slice(3) : ''))

@@ -213,7 +213,8 @@ blockquote p:last-child{margin-bottom:0}
     <li><strong>不做本地小模型兜底。</strong>判断「值不值得记」要调用你配置的模型，会产生费用。</li>
   </ul>
 
-  <div class="note"><b>三个宿主，一套用法。</b>安装步骤按宿主略有不同，但聊天里的话术、面板、数据格式完全一致。你可以在三个工具里说同样的话。</div>
+  <div class="note"><b>三个宿主可共用一份本机库。</b>原生聊天入口随宿主与接入档位而变。工具档、钩子未信任或聊天操作受限时，可以从绑定的本机面板继续。</div>
+  <p>本手册适用于 test2 公开测试包。已有安装先看 <a href="docs/ONBOARDING.md#65-想装到别的宿主">宿主入口刷新说明</a>，用包内 <code>WHICH-BUILD.txt</code> 核对构建。</p>
 </section>
 
 <!-- 2 -->
@@ -225,7 +226,7 @@ blockquote p:last-child{margin-bottom:0}
     <thead><tr><th style="width:30%">平台</th><th style="width:20%">能不能装</th><th>说明</th></tr></thead>
     <tbody>
       <tr><td class="k">Windows 10 / 11 x64 + NVIDIA 显卡</td><td><strong>可以</strong></td><td>本机三宿主全链路实测过，这是当前最稳的组合</td></tr>
-      <tr><td class="k">Windows 10 / 11 x64 + 核显</td><td>可以装，未验完</td><td>依赖和预制检查能过；首次编码在虚拟机上崩过一次，真实机器还没复现</td></tr>
+      <tr><td class="k">Windows 10 / 11 x64 无 NVIDIA</td><td>端到端待验</td><td>隔离客机通过依赖预检，首次编码遇到崩溃。待无 NVIDIA 真机冷装并跑通记忆操作</td></tr>
       <tr><td class="k">macOS 15+ Apple Silicon</td><td>引擎可用</td><td>原生冷装与记忆引擎已验证；三个宿主在 Mac 上的桌面体验还没验收</td></tr>
       <tr><td class="k">macOS Intel</td><td><strong>装不上</strong></td><td>锁文件里没有对应的 PyTorch 包</td></tr>
       <tr><td class="k">Windows ARM / 32 位 / Linux</td><td><strong>不行</strong></td><td>没有轮子或未适配</td></tr>
@@ -302,7 +303,7 @@ uv run python hosts/codex/install.py --apply</code></pre>
   <h3><span class="hosttag d">D</span>DeepSeek Harness</h3>
   <pre><code>uv run python hosts/dsh/install.py --apply</code></pre>
   <p>默认 <code>--mode profile</code>：开场注入画像，聊天里能开面板、能明确补记。另有 <code>--mode turn</code>（每轮召回，实验性）和 <code>--mode none</code>（只装工具面）。</p>
-  <p>DSH 没有轮末写入钩子：要它记，就在聊天里明确说一句「帮我记住……」。</p>
+  <p>DSH 处理明确补记时会在当轮回显结果。在一条消息里说清希望留给未来对话的完整事实。</p>
 
   <h3>三个都装？</h3>
   <p>可以。三个安装器默认都指向同一个数据目录（<code>~/.March7</code>），所以记忆天然共用。如果给某个宿主单独指定了 <code>--data-dir</code>，记得另外两个也指到同一个目录，否则会出现「A 记的 B 查不到」。</p>
@@ -373,7 +374,7 @@ uv run python hosts/codex/install.py --apply</code></pre>
   <p class="sub">这一节是日常主路径。标 <span class="verified">实测</span> 的句子，是 2026 年 11 月在三宿主里真实说过的；方括号里是可替换的示例内容。</p>
 
   <h3>记一条</h3>
-  <div class="step"><p class="say">「帮我记住，我以后希望周报先列结论，再列细节。」</p><p class="see">回复会说明实际补记了什么。工作流类、偏好类、项目决定最适合；一次性任务（「帮我改这段代码」）不会被记。</p></div>
+  <div class="step"><p class="say">「帮我记住，我以后希望周报先列结论，再列细节。」</p><p class="see">用自己的话给出完整事实，当轮回复会说明补记结果。也可以留下一次重要的亲历，保留当时的时间和细节。只对本轮有效的任务参数或授权会被拒收。</p></div>
   <div class="step"><p class="say"><strong>「在 March7 测试记忆库里，把『周末住在杭州』改成『只在每年七月住在杭州』」</strong><span class="verified">实测</span></p><p class="see">明确点出库名或项目、用引号给出目标，识别率最高。改完旧版留在历史里。</p></div>
 
   <h3>查回来</h3>
@@ -382,15 +383,21 @@ uv run python hosts/codex/install.py --apply</code></pre>
   <div class="step"><p class="say"><strong>「当前库和项目」</strong><span class="verified">实测</span></p><p class="see">返回库编号、路径和项目假名。跨宿主对不上号时，先问这一句。</p></div>
 
   <h3>改、归档、恢复</h3>
-  <div class="step"><p class="say">「把这条改成『我用黄册记录演练步骤』」</p><p class="see">纠正会新建版本，旧原话进历史。同名多条时先报「第几条」或补一句能区分的文字。</p></div>
-  <div class="step"><p class="say"><strong>「把这条记忆归档」</strong><span class="verified">实测</span> / 「还原刚才那条」</p><p class="see">归档后不再参与普通召回，但能在面板「历史」里找到并恢复。</p></div>
+  <div class="step"><p class="say">「这轮别用记忆，整理这段话」</p><p class="see">WorkBuddy 原生提交和 DSH 启用注入的原生入口可暂停本轮 March7 自动注入，下一轮恢复。宿主已有聊天上下文、WorkBuddy 会话开始时送入的画像和主动记忆工具仍可能提供旧内容。</p></div>
+  <div class="step"><p class="say">「把『我用绛色册记排练步骤』这条记忆改成『我用蓝色册记排练步骤』」</p><p class="see">引用能唯一定位的完整旧正文，并给出完整新正文。正文内已有文件名引号时，请保留，外层用另一种引号包住整句。出现多个候选时，核对后用序号或短编号再说一次。Codex 显示钩子待审阅时，请先在设置的 Hooks 中核对并信任 March7 的 UserPromptSubmit 钩子。</p></div>
+  <div class="step"><p class="say">「查一下灰卡」→「看看记忆库现在怎么样」→「把这条记忆改成『我用绿卡记录演练进度』」</p><p class="see">保持同一会话和项目。选择过期或目标变化后请重新查找。收到「已纠正」后，普通查找可核对新版本，「查找历史」可核对旧原话。</p></div>
+  <div class="step"><p class="say">「你都记得我哪些？」→「下一页」</p><p class="see">每页最多五条个人和当前项目的有效长期记忆。按本页序号或条目编号继续管理，也可打开记忆面板查看完整记录和用户画像。</p></div>
+  <div class="step"><p class="say">「查找记录排练进度使用的本子」或「查找历史 2026-12-07 的记忆」</p><p class="see">可用专名、编号或描述查找。可能相关的结果要另报编号或本页序号。当前范围查空、仅历史命中或语义查找降级都会提示。日期按本机写入日筛选，「查找历史」可核对旧版与已停止召回条目。</p></div>
+  <div class="step"><p class="say">「将编号 <code>a3b4c5d6</code> 的记忆内容改成『新正文』」</p><p class="see">中间换了话题或又查了别的内容时，可以用第一次查到的短编号，或引用能唯一定位的旧文，再给出完整的新正文。</p></div>
+  <div class="step"><p class="say"><strong>「把这条记忆归档」</strong><span class="verified">实测</span> / 「还原刚才那条」</p><p class="see">归档后退出普通召回，历史和导出仍保留原条。可以在面板「历史」恢复，恢复后重新参与普通召回。</p></div>
 
   <h3>删掉</h3>
-  <div class="step"><p class="say">「忘掉这条」</p><p class="see">先显示永久删除预览（正文 + 作用域）。核对后<strong>另发一条</strong>「确认删除」或「取消删除」。</p></div>
+  <div class="step"><p class="say">「忘掉蓝色台灯」或「预览擦除第 1 条、第 2 条」</p><p class="see">先核对永久擦除清单。使用短片段可能找到多条，预览会显示命中条目和作用域。接受整张清单可说「确认删除」，也可以说「取消删除」。只想删其中一条时，请重新预览那个编号。</p></div>
   <div class="note warn"><b>授权边界：</b>预览只对同一聊天、同一项目、同一版本有效。换了聊天、说了别的请求、条目变了或超过时限，都要重新查一次。永久删除无法撤销，但会留一张不含正文的回执。</div>
   <div class="step"><p class="say">「查看擦除回执」</p><p class="see">回执记录范围、条数、验证状态，不含被删正文。回执只能证明 March7 覆盖的范围——旧导出、备份、宿主原对话、模型服务商日志要分别处理。</p></div>
 
   <h3>记忆体检与批量整理</h3>
+  <div class="step"><p class="say">「批量纠正：把第 1 条改成『完整的新事实』；把编号 <code>a3b4c5d6</code> 改成『另一条完整新事实』」</p><p class="see">每批两到五条，也可用完整旧文或能唯一定位的描述。核对每项和完整新文后，另发「确认批量纠正」或「取消批量纠正」。成功后凭回执的新旧编号分别查普通列表和历史。</p></div>
   <p>记忆多了会出现同义重复、旧版残留、错归项目的条目。体检就是一次性把它们找出来，给你一份可确认、可撤销的整理方案。</p>
   <div class="step"><p class="say"><strong>「帮我检查个人记忆」</strong><span class="verified">实测</span> / 「检查当前项目记忆」</p><p class="see">返回几组候选：同义重复、相关但独立、有证据支持的更新、待复核。每组带编号。</p></div>
   <div class="step"><p class="say"><strong>「按返回的组号，生成记忆整理预览」</strong><span class="verified">实测</span></p><p class="see">给出草稿编号（形如 <code>M7-…</code>）和「将归档哪几条、保留哪几条」。<strong>此时还没动库。</strong></p></div>
@@ -416,9 +423,10 @@ uv run python hosts/codex/install.py --apply</code></pre>
     <li><strong>双击入口</strong>：数据目录里与记忆库同放的 <code>March7 记忆面板.cmd</code>（三个宿主的安装器都会放一个）</li>
     <li><strong>再打开</strong>：会复用已经跑着的服务，不重复起进程；会话过期后从原入口重开</li>
   </ul>
-  <div class="note">面板打开的是「安装时绑定的那个库」。想看得另一个库，用「设置与切换库」，不会改变宿主绑定的库。</div>
+  <div class="note">面板打开安装时绑定的库。可先核对库编号，点「当前库」展开目录。想打开另一个已有的本机库，用「设置与切换库」，宿主绑定仍由安装配置管理。</div>
+  <p>导航按「浏览记忆」和「工具与设置」分组。用键盘切换到体检等工具页后，焦点会落在页标题，按 Tab 可继续操作。</p>
 
-  <h3>六个分区</h3>
+  <h3>面板分区</h3>
   <table class="t">
     <thead><tr><th style="width:18%">分区</th><th>里面是什么</th><th style="width:26%">能做什么</th></tr></thead>
     <tbody>
@@ -434,12 +442,13 @@ uv run python hosts/codex/install.py --apply</code></pre>
   <h3>找一条</h3>
   <ol>
     <li>搜索框输入正文、原话里的词，或直接贴记忆编号；</li>
-    <li>用状态下拉（有效 / 已归档 / 已过期 / 已被替代）和项目范围缩小；</li>
-    <li>点「查看详情」：原话、来源版本、写入时间、适用期限、作用域。</li>
+    <li>按项目范围和状态缩小结果。当前条目显示「有效」或「较少使用」，旧版本和已归档条目在「历史」。</li>
+    <li>点「查看详情」，再点「查看来源与原话」核对原话。来源版本、写入时间和适用期限可在「来源记录详情」展开。</li>
+    <li>「返回列表」会沿用原来的搜索词、范围、状态和页码，原结果仍在时会聚焦对应详情按钮。筛选无结果时可点「清除筛选」，继续在原范围查找。</li>
   </ol>
 
   <h3>改一条</h3>
-  <p>详情页点「纠正」，输入<strong>一条完整的新事实</strong>（不是补丁）。提交后新版本生效，旧版进「历史」，随时能对照。默认要再确认一次；可以在设置里关掉提醒，但点了就是提交。</p>
+  <p>在详情中输入<strong>一条完整的新事实</strong>，点「纠正记忆」，核对预览后确认。成功后面板会停在新版本并显示「已纠正」，可点「查看旧版本」核对旧原话。返回原筛选时，旧关键词可能已匹配不到新正文。设置中可关闭纠正提醒，关闭后点击即提交。</p>
 
   <h3>归档 / 恢复</h3>
   <p>归档 = 暂时停用，不参与召回也不出现在默认列表，但没删。到「历史」里找到它点「恢复」即可。适合「这个偏好先放放」。</p>
@@ -447,10 +456,11 @@ uv run python hosts/codex/install.py --apply</code></pre>
   <h3>永久擦除</h3>
   <ol>
     <li>详情页点「永久擦除」；</li>
-    <li>核对预览里的正文和作用域；</li>
+    <li>核对预览里的正文、状态、作用域和库编号。按键盘操作时，预览首先聚焦「取消」，按 Enter 可取消并回到原条目；</li>
     <li>确认后立即执行，<strong>没有恢复按钮</strong>；</li>
     <li>到「擦除回执」核对结果。</li>
   </ol>
+  <p>条目或作用域变化时，请重新核对目标。遇到「操作未能核实完成」，先看列表和擦除回执，再决定是否重试。</p>
   <div class="note warn">擦除只覆盖 March7 自己存的那份。之前导出的文件、宿主自己的对话记录、备份、模型服务商的日志，都要各自处理。</div>
 
   <h3>记忆体检（面板版）</h3>
@@ -468,7 +478,7 @@ uv run python hosts/codex/install.py --apply</code></pre>
   <table class="t">
     <thead><tr><th style="width:22%">能力</th><th>WorkBuddy</th><th>Codex</th><th>DeepSeek Harness</th></tr></thead>
     <tbody>
-      <tr><td class="k">自动写入</td><td>每轮结束尝试</td><td>每轮结束尝试（notify）</td><td><strong>不做</strong>，要你明确说「帮我记住」</td></tr>
+      <tr><td class="k">自动写入</td><td>每轮结束尝试</td><td>每轮结束尝试（notify）</td><td>按明确补记意图当轮处理</td></tr>
       <tr><td class="k">开场带背景</td><td>有（会话启动注入）</td><td><strong>没有注入通道</strong></td><td>有（插件注入系统提示）</td></tr>
       <tr><td class="k">主动查</td><td>可以</td><td>可以，但要它主动调工具</td><td>可以</td></tr>
       <tr><td class="k">一句话开面板</td><td>原生入口</td><td>已信任的原生入口</td><td>原生入口（profile / turn 档）</td></tr>

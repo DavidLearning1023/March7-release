@@ -64,6 +64,20 @@ _WRITE_MESSAGES = {
     "empty": "这一轮没有发现可写入的事实。",
     "unobserved": "今日没有这个范围内的写入记录。",
 }
+_WRITE_REJECTION_MESSAGES = {
+    "rule_1_should_write": "没有足够有用的信息可写入。",
+    "rule_2_l0_double_condition": "画像需要用户本人明确陈述。",
+    "rule_3_forbidden_overclaims": "候选超出了原话能支持的范围。",
+    "rule_4_absolute_words": "原话没有支持候选中的绝对说法。",
+    "rule_5_one_off": "一次性任务参数或授权只对本次有效。",
+    "source_quote_mismatch": "候选和本轮可核对的用户原话对不上。",
+    "project_identity_required": _WRITE_MESSAGES["project_identity_required"],
+}
+
+
+def write_rejection_message(rule: str) -> str:
+    """把拒写规则转成固定文案，避免回显账本或模型提供的自由文本。"""
+    return _WRITE_REJECTION_MESSAGES.get(rule, _WRITE_MESSAGES["rejected"])
 _RECALL_MESSAGES = {
     "active_match": "该范围最近的主动检索有匹配，依据是关键词或向量距离。结果同时带记忆原话及来源。",
     "automatic_match": "自动注入使用了词面匹配、项目权限和当前状态均通过的记录。",

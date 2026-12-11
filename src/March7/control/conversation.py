@@ -5,12 +5,15 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 import sqlite3
 import time
+import unicodedata
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
+from difflib import get_close_matches
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -18,10 +21,10 @@ from uuid import uuid4
 from March7 import config, delete_receipt, diagnostics, erase, maintenance
 from March7.control import dialogue
 from March7.l0_profile import ProfileStore
-from March7.retriever import scope_allows
+from March7.retriever import lookup_read_only, scope_allows
 from March7.schemas import ConflictStatus, Memory, MemoryStatus, ResolutionType
 from March7.source_proof import is_native_message_id
-from March7.store import ManagementDetail, MemoryStore
+from March7.store import ManagementDetail, MemoryCorrection, MemoryStore
 
 COMMAND = re.compile(r"/March7[ \t]+(erase|approve|cancel|archive|restore|expire|fix|history)[ \t]+([^\r\n]+)")
 EXPLICIT_ERASE = re.compile(
@@ -37,9 +40,12 @@ PREVIEW_TTL = 600
 
 _NOT_FOUND = "指定的记忆不存在、不可见，或目标条件没有匹配。"
 _SELECTION_HELP = "请给出完整记忆 ID、明确文字条件，或用新版记忆 ID 指明冲突范围。"
+TARGET_CHANGED = "这条记忆或其作用域已变化，请重新核对目标。"
+ACTION_UNVERIFIED = "操作未能核实完成。请先核对记忆列表和擦除回执，再决定是否重试。"
 _LOGGER = logging.getLogger(__name__)
 _MAX_CANDIDATES = 5
 _ACTIVE = {MemoryStatus.ACTIVE, MemoryStatus.AGING}
+_CORRECTION_SELECTIONS = {"correction_candidates", "correction_target"}
 _REFERENCE = re.compile(r"(?:(?:刚才|上一轮|上轮)的?)?(?:这|那|一)条(?:记忆)?")
 _NUMBERED = re.compile(r"第[ \t]*([一二三四五1-5])[ \t]*条(?:记忆)?")
 _POLITE = re.compile(r"^(?:(?:请(?:你)?|麻烦(?:你)?|帮我|给我)[ \t]*|用[ \t]*March7[ \t]+)+")
@@ -47,14 +53,48 @@ _AMBIGUOUS = re.compile(
     r"全部|所有|任何|这些|那些|有关|相关|之类|其他|或者|以及|并且|同时|"
     r"不要|别删|不需要|不能|不用|不想|不必|别动|如果|除非|否则|假设|只是|举例|吗$|好不好$|行不行$"
 )
+_QUOTE_PAIRS = {"「": "」", "『": "』", "“": "”", "‘": "’", '"': '"'}
 _QUOTES = re.compile(r"[「」“”\"『』‘’]")
-_CORRECTION = re.compile(r"(?:把|将)(.+?)(?:改成|改为|纠正为|更正为)(.+)")
+_QUOTED_LITERAL = r'''「[^」]*」|『[^』]*』|“[^”]*”|‘[^’]*’|"[^"]*"'''
+_CORRECTION = re.compile(
+    rf'(?:把|将)((?:{_QUOTED_LITERAL}|[^「」『』“”‘’"])+?)(?:改成|改为|纠正为|更正为|更新为|修改为|改写成)(.*)'
+)
+_QUOTED_CORRECTION_TARGET = re.compile(
+    rf"(?:这条记忆[，, \t]*)?({_QUOTED_LITERAL})(?:[ \t]*[这那]条记忆(?:的?内容)?)?"
+)
+_CORRECTION_ID = re.compile(r"[a-fA-F0-9]{8}|[a-fA-F0-9-]{36}")
+_CORRECTION_ID_TARGET = re.compile(
+    rf"编号[ \t]*({_QUOTED_LITERAL}|[a-fA-F0-9*`-]+)(?:[ \t]*(?:[这那]条|的)?记忆(?:的?内容)?)?"
+)
+_ASSISTANT_CORRECTION_REFERENCE = re.compile(r"你(?:刚才)?(?:定位到|查到|找到)的那条记忆(?:的?内容)?")
+_RECENT_CORRECTION_TARGET = re.compile(r"(?:刚才|刚刚|上轮|上一轮)?的?(?:这|那)条(?:新)?记忆(?:的?内容)?")
 _QUALIFIED_CORRECTION_TARGET = re.compile(
     r'March7[ \t]+(?:测试)?记忆库(?:里|中)的?[ \t]*(「[^」]+」|『[^』]+』|“[^”]+”|"[^"]+")'
     r'(?:[ \t]*这条记忆)?[ \t]*[，,]?'
 )
-_LOOKUP = re.compile(r"(查找历史|查一下历史|找一下|查一下|查找|搜一下|搜索|找找|查查)(.+)")
-_QUESTION = re.compile(r"(?:你)?(?:还)?记得(?:关于)?(.+?)(?:吗|的记忆吗)")
+_LOOKUP = re.compile(r"(?:((?:查找|查一下|查)[ \t]*历史)|(找一下|查一下|查找|搜一下|搜索|找找|查查))(.+)")
+_QUESTION = re.compile(r"(?:你)?(?:还)?记得(?:关于)?(.+?)(?:的记忆吗|吗)")
+_BROWSE = re.compile(
+    r"(?:你)?(?:还)?(?:都)?记得我(?:都)?(?:哪些|什么)(?:事|记忆)?|"
+    r"(?:我的记忆|你记得的(?:我的)?记忆)(?:都)?有哪些|(?:列出|浏览)(?:我(?:的)?|全部|所有)*记忆"
+)
+_BROWSE_PAGE = re.compile(r"浏览记忆[ \t]*第[ \t]*([1-9][0-9]{0,3})[ \t]*页")
+_HISTORY_BROWSE = re.compile(r"查找历史|查历史|浏览历史记忆")
+_DATE_LOOKUP = re.compile(
+    r"(\d{4})(?:-(\d{1,2})-(\d{1,2})|年(\d{1,2})月(\d{1,2})日)(?:[ \t]*的记忆)?"
+)
+_DESCRIBED_TARGET = re.compile(r"(.+?)(?:这|那)条记忆(?:的?内容)?")
+# 裸写新正文时，标点可连接事实，也可能引出对本轮动作的撤回或另一条指令。
+_TRAILING_INSTRUCTION = re.compile(
+    r"[，,。！!、]\s*(?:但|然后|再把|先别|先不|暂不|暂缓|请先|改成|改为|算了|罢了|等等|等一下)|"
+    r"[，,。！!、][^，,。！!、]{0,16}(?:别|勿|不(?:再|必|要|用)?|无需)"
+    r"(?:再|继续|实际|直接|真的|现在|替我|给我)?\s*"
+    r"(?:修改|更改|改动|改写|改|纠正|更正|更新|覆盖|写入|保存|执行|提交|动)"
+    r"(?=这|那|我的|记忆|原|旧|[。！!，,、\s]|$)|"
+    r"[，,。！!、][^，,。！!、]{0,16}(?:取消|撤回|撤销|放弃|停止|终止|作废)"
+    r"(?:这次|本次|这条|这轮|本轮|刚才|前面|上述|这个|此次|之前)?的?"
+    r"(?:修改|更改|改动|改写|纠正|更正|更新|写入|保存|操作|请求|命令|提交|指令)"
+)
 _ACTIONS = {
     "永久删除": "erase", "永久擦除": "erase", "永久删掉": "erase", "删除掉": "erase",
     "删除": "erase", "删掉": "erase", "擦除": "erase", "忘掉": "preview", "归档": "archive", "收起来": "archive",
@@ -63,15 +103,22 @@ _ACTIONS = {
 _VERBS = "|".join(_ACTIONS)
 _VERB = re.compile(rf"({_VERBS})(.+)?")
 _POSTFIX = re.compile(rf"把(.+?)({_VERBS})")
-_REMEMBER = re.compile(r"(?:替我)?(?:补记一下|补记|记下来|记一下|记住|记下)[：: \t，,]*(.+)")
 _EXPORT = re.compile(r"(?:把)?(?:我的|全部|所有)?记忆(?:全部)?(?:导出|导出来)|导出(?:我的|全部|所有)?记忆(?:为 ?(JSON|Markdown))?", re.I)
 _STATUS = re.compile(r"(?:(?:看看|查看|查一下)(?:我的)?记忆库(?:状态|现在怎么样)|记忆库(?:状态|里有多少条记忆|现在怎么样))")
 _DIAGNOSTICS = re.compile(r"(?:(?:查看|查一下)?(?:March7 ?)?记忆诊断|当前(?:是哪个|绑定了哪个)记忆库(?:和项目)?|当前(?:是哪个|绑定了哪个)项目|当前库和项目)")
 _WHY_WRITE = re.compile(r"(?:本轮|这轮|刚才)?为什么(?:本轮|这轮|刚才)?(?:没|没有)(?:记住|写入)(?:这条(?:记忆)?)?")
 _WHY_RECALL = re.compile(r"(?:本轮|这轮|刚才)?为什么(?:用了|用|注入了|召回了)这条(?:记忆)?")
 _RECEIPT = re.compile(r"(?:看看|查看|查一下)?(?:刚才的|最近的|最新的)?(?:删除|擦除)回执")
-_CONFIRM = re.compile(r"确认(?:永久)?(?:删除|删掉|擦除)(?:这条(?:记忆)?|刚才那条(?:记忆)?)?")
+_CONFIRM = re.compile(r"确认(?:永久)?(?:删除|删掉|擦除)((?:这条|那条|刚才那条)(?:记忆)?)?")
 _CANCEL = re.compile(r"取消(?:永久)?(?:删除|删掉|擦除)(?:这条(?:记忆)?)?")
+_PAUSE_INJECTION = re.compile(
+    r"(?:这轮|本轮|这一轮|这次|本次)(?:先)?(?:别|不要|不用|暂不|不使用|别提|不要提)"
+    r"(?:使用|调用|引用|用|提)?(?:我的|以前的|长期)?记忆(?:[，,。；;：:]\s*.+)?"
+)
+_ERASE_PREVIEW = re.compile(r"(?:预览(?:永久)?(?:删除|擦除)|忘掉)[ \t]*[：:]?[ \t]*(.+)")
+_BATCH_TARGET = re.compile(rf"(?:{_QUOTED_LITERAL}|[^「」『』“”‘’\"、，,])+")
+_BATCH_CORRECTION = re.compile(r"(?:预览)?批量纠正[ \t]*[：:]?[ \t]*(.+)")
+_BATCH_EDIT = re.compile(rf"(?:{_QUOTED_LITERAL}|[^「」『』“”‘’\"；;])+")
 _MAINTENANCE_CHECK = re.compile(r"(?:(?:检查|体检)(个人|当前项目)记忆|给(个人|当前项目)记忆做个体检)(?:[ \t]+第([1-9][0-9]{0,3})页)?")
 _MAINTENANCE_QUICK_PREVIEW = re.compile(r"整理(个人|当前项目)记忆")
 _MAINTENANCE_COMMAND = re.compile(
@@ -85,14 +132,29 @@ class MemoryRequest:
     action: str
     target: str = ""
     content: str = ""
+    literal_target: str = ""
 
 
 def _unquote(text: str) -> str:
     text = text.strip()
-    for left, right in (("「", "」"), ("『", "』"), ("“", "”"), ('"', '"')):
+    for left, right in _QUOTE_PAIRS.items():
         if text.startswith(left) and text.endswith(right):
             return text[1:-1].strip()
     return text
+
+
+def _quoted_correction_target(literal: str) -> str | None:
+    """完整旧正文已被外层引号包住，正文内的引号须成对。"""
+    target = _unquote(literal)
+    closing_quotes: list[str] = []
+    for quote in _QUOTES.findall(target):
+        if closing_quotes and quote == closing_quotes[-1]:
+            closing_quotes.pop()
+        elif quote in _QUOTE_PAIRS:
+            closing_quotes.append(_QUOTE_PAIRS[quote])
+        else:
+            return None
+    return target if target and not closing_quotes else None
 
 
 def _natural_target(raw: str) -> str | None:
@@ -105,6 +167,32 @@ def _natural_target(raw: str) -> str | None:
     if text == quoted and (re.search(r"[，,；;。：:！!？?]", text) or _AMBIGUOUS.search(text)):
         return None
     return quoted
+
+
+def _lookup_target(raw: str) -> str | None:
+    """完整旧文允许成对的内层引号，未加外引号时仍走普通短目标。"""
+    text = raw.strip()
+    if _unquote(text) != text:
+        return _quoted_correction_target(text)
+    return _natural_target(text)
+
+
+def _correction_target(raw: str) -> str | None:
+    """接受明确编号或正文。助手定位的指代需要用户另行明确。"""
+    if _ASSISTANT_CORRECTION_REFERENCE.fullmatch(raw):
+        return ""
+    if _RECENT_CORRECTION_TARGET.fullmatch(raw):
+        return "这条"
+    if numbered := _CORRECTION_ID_TARGET.fullmatch(raw):
+        target = _unquote(numbered[1])
+        for wrapper in ("**", "`"):
+            if target.startswith(wrapper) and target.endswith(wrapper):
+                target = target[len(wrapper):-len(wrapper)].strip()
+        return target if _CORRECTION_ID.fullmatch(target) else None
+    if literal := _QUALIFIED_CORRECTION_TARGET.fullmatch(raw) or _QUOTED_CORRECTION_TARGET.fullmatch(raw):
+        return _quoted_correction_target(literal[1])
+    description = _DESCRIBED_TARGET.fullmatch(raw)
+    return _natural_target(description[1] if description else raw)
 
 
 def match_memory_request(prompt: str) -> MemoryRequest | None:
@@ -135,43 +223,70 @@ def match_memory_request(prompt: str) -> MemoryRequest | None:
         return MemoryRequest("why_write")
     if _WHY_RECALL.fullmatch(query):
         return MemoryRequest("why_recall")
+    if not question and _RECEIPT.fullmatch(text):
+        return MemoryRequest("receipt")
+    if _BROWSE.fullmatch(query):
+        return MemoryRequest("browse")
+    if _HISTORY_BROWSE.fullmatch(query):
+        return MemoryRequest("history_lookup")
+    if match := _BROWSE_PAGE.fullmatch(query):
+        return MemoryRequest("browse", content=match[1])
+    if query in {"下一页", "上一页"}:
+        return MemoryRequest("lookup_page", query)
     if match := _QUESTION.fullmatch(query):
-        if target := _natural_target(match[1]):
+        if target := _lookup_target(match[1]):
             return MemoryRequest("lookup", target)
     if match := _LOOKUP.fullmatch(query):
-        raw = match[2].strip()
+        action = "history_lookup" if match[1] else "lookup"
+        raw = match[3].strip()
         if raw.startswith("关于") and raw.endswith("的记忆"):
             raw = raw.removeprefix("关于").removesuffix("的记忆")
-        if target := _natural_target(raw):
-            return MemoryRequest("history_lookup" if match[1].endswith("历史") else "lookup", target)
+        numbered = _CORRECTION_ID_TARGET.fullmatch(raw)
+        if numbered and (target := _correction_target(raw)):
+            return MemoryRequest(action, target)
+        if target := _lookup_target(raw):
+            # 紧连的历史前缀可能是专名的一部分。空格或引号可以明确分隔命令。
+            literal = (
+                "历史" + target if match[1] and not match[3][0].isspace()
+                and raw[:1] not in _QUOTE_PAIRS and not _DATE_LOOKUP.fullmatch(target) else ""
+            )
+            return MemoryRequest(action, target, literal_target=literal)
+    if _PAUSE_INJECTION.fullmatch(text):
+        return MemoryRequest("pause_injection")
     if question:
         return None
-    if _CONFIRM.fullmatch(text):
-        return MemoryRequest("confirm")
+    if match := _BATCH_CORRECTION.fullmatch(text):
+        return MemoryRequest("correction_preview", match[1])
+    if text == "确认批量纠正":
+        return MemoryRequest("correction_confirm")
+    if text == "取消批量纠正":
+        return MemoryRequest("correction_cancel")
+    if match := _ERASE_PREVIEW.fullmatch(text):
+        return MemoryRequest("erase_preview", match[1])
+    if match := _CONFIRM.fullmatch(text):
+        return MemoryRequest("confirm", match[1] or "")
     if _CANCEL.fullmatch(text):
         return MemoryRequest("cancel")
-    if _RECEIPT.fullmatch(text):
-        return MemoryRequest("receipt")
     if match := _EXPORT.fullmatch(text):
         return MemoryRequest("export", "json" if (match[1] or "").lower() == "json" else "md")
-    if match := _REMEMBER.fullmatch(text):
-        if content := _unquote(match[1]):
-            if content not in {"这条", "那条", "这个", "那个", "上面的话", "我说的话"}:
-                return MemoryRequest("remember", content=content)
-        return None
-    if match := _CORRECTION.fullmatch(text):
-        raw_target = match[1].strip()
-        qualified = _QUALIFIED_CORRECTION_TARGET.fullmatch(raw_target)
-        target = _natural_target(qualified[1] if qualified else raw_target)
-        content = _unquote(match[2])
-        unquoted = content == match[2].strip()
-        if target and content and not _QUOTES.search(content) and (
-            not unquoted or not (_AMBIGUOUS.search(content) or re.search(r"[，,；;？?]", content))
+    if match := _CORRECTION.fullmatch(text.removeprefix("现在").lstrip(" ，,")):
+        target = _correction_target(match[1].strip())
+        raw_content = match[2].strip().lstrip("：:").strip()
+        content = _unquote(raw_content)
+        unquoted = content == raw_content
+        if target is not None and not _QUOTES.search(content) and (
+            not unquoted or not (
+                _AMBIGUOUS.search(content) or _TRAILING_INSTRUCTION.search(content) or re.search(r"[；;？?]", content)
+            )
         ):
+            if unquoted and (content == "目标内容" or not re.search(r"\w", content)):
+                content = ""
             return MemoryRequest("fix", target, content)
         return None
     if match := _POSTFIX.fullmatch(text):
         raw, verb = match.groups()
+        if _ACTIONS[verb] == "preview":
+            return MemoryRequest("erase_preview", raw)
     elif match := _VERB.fullmatch(text):
         verb, raw = match.groups()
     else:
@@ -318,7 +433,17 @@ def _erase(
 ) -> dict[str, Any]:
     targets = tuple(memory.id for memory in memories)
     project_scope = f"project:{project_id}"
-    pending = delete_receipt.prepare_single_receipt(store.data_dir, targets[0]) if expected_revisions else None
+    scope = delete_receipt.SCOPE_SINGLE if len(targets) == 1 else delete_receipt.SCOPE_SELECTION
+    pending = None
+    if expected_revisions and len(targets) == 1:
+        pending = delete_receipt.prepare_single_receipt(store.data_dir, targets[0])
+    elif expected_revisions:
+        payload = delete_receipt.build_receipt(
+            scope=scope, targets=targets, deleted={}, audit=[], verification={},
+        ).as_dict()
+        payload["verification"]["verdict"] = "pending"
+        pending = delete_receipt.receipts_dir(store.data_dir) / f"pending-{payload['receipt_id']}.json"
+        _write_turn(pending, payload)
     try:
         outcome = erase.perform_erase(
             store,
@@ -338,7 +463,7 @@ def _erase(
             pending.unlink(missing_ok=True)
         raise
     receipt = delete_receipt.build_receipt(
-        scope=delete_receipt.SCOPE_SINGLE if len(targets) == 1 else delete_receipt.SCOPE_SELECTION,
+        scope=scope,
         targets=targets,
         deleted=outcome.deleted,
         audit=outcome.audit,
@@ -363,18 +488,19 @@ def embed_correction(content: str) -> list[float]:
 def apply_memory_action(
     store: MemoryStore, memory: Memory, action: str, *, content: str = "",
     expected_revision: str | None = None, host: str = "panel",
+    session_id: str | None = None, event_id: str | None = None,
 ) -> dict[str, Any]:
     """使用已核对的目标做单条处置，存储层在事务内复核版本。"""
     profile = ProfileStore(store.data_dir / config.PROFILE_FILENAME)
     memory_id = memory.id
-    options = {"expected_revision": expected_revision} if expected_revision is not None else {}
+    options: dict[str, Any] = {"expected_revision": expected_revision} if expected_revision is not None else {}
     if action == "restore":
         if memory.status != MemoryStatus.ARCHIVED:
             raise ValueError("只能恢复已归档的记忆；已被纠正或合并的旧条保留在历史中。")
         if not store.transition_memory(memory, MemoryStatus.ACTIVE, **options):
-            raise ValueError("记忆状态已变化，请重新查看。")
+            raise ValueError(TARGET_CHANGED)
         profile.restore_visibility(memory_id)
-        return {"status": "restored", "message": f"已恢复记忆 {memory_id}。"}
+        return {"status": "restored", "message": f"已恢复记忆 {memory_id}，它重新参与普通召回。"}
     if memory.status not in (MemoryStatus.ACTIVE, MemoryStatus.AGING):
         raise ValueError("该记忆已失效，请指定当前有效的记忆。")
     phrases = store.unshared_profile_phrases(memory.scope, (memory.content, memory.source_quote))
@@ -383,8 +509,10 @@ def apply_memory_action(
         new_id = str(uuid4())
         if expected_revision is not None:
             options["host"] = host
+        if session_id and event_id:
+            options["source"] = {"session_id": session_id, "message_id": event_id, "quote": content}
         if not store.fix_memory(memory, new_id, content, embed_correction(content), **options):
-            raise ValueError("记忆已变化，请重新查看后纠正。")
+            raise ValueError(TARGET_CHANGED)
         profile.suppress(memory_id, profile_digests)
         message = f"已纠正 {memory_id}，旧条保留为历史。当前记忆 ID {new_id}。"
         if profile_digests:
@@ -393,10 +521,10 @@ def apply_memory_action(
     if action not in {"archive", "expire"}:
         raise ValueError("未知的记忆处置动作。")
     if not store.transition_memory(memory, MemoryStatus.ARCHIVED, **options):
-        raise ValueError("记忆状态已变化，请重新查看。")
+        raise ValueError(TARGET_CHANGED)
     profile.suppress(memory_id, profile_digests)
     status = "expired" if action == "expire" else "archived"
-    return {"status": status, "message": f"记忆 {memory_id} 已停止召回，仍可查历史。"}
+    return {"status": status, "message": f"记忆 {memory_id} 已停止召回，仍可查历史，并保留在导出中。"}
 
 
 def _manage_memory(
@@ -521,13 +649,23 @@ def _detail(store: MemoryStore, memory_id: str, project_id: str | None) -> Manag
 
 def _save_selection(
     store: MemoryStore, path: Path, project_id: str | None, memory_ids: list[str], kind: str,
+    *, listing: dict[str, Any] | None = None,
 ) -> list[Memory]:
     details = [_detail(store, memory_id, project_id) for memory_id in memory_ids]
+    if listing is not None:
+        now = int(time.time())
+        for detail in details:
+            historical = detail.memory.status not in _ACTIVE or (
+                detail.expires_at is not None and detail.expires_at <= now
+            )
+            if historical != listing["history"]:
+                raise ValueError("列表里的记忆状态已变化，请重新查找并核对。")
     _write_turn(path, {
         "kind": kind,
         "project_id": project_id,
         "expires_at": int(time.time()) + PREVIEW_TTL,
         "items": [[detail.memory.id, detail.revision] for detail in details],
+        **({"listing": listing} if listing is not None else {}),
     })
     return [
         detail.memory.model_copy(update={"source_quote": detail.source.get("quote") or detail.memory.source_quote})
@@ -578,7 +716,136 @@ def propose_conversation_erase(
     return {"status": "preview", "message": render_user_result(result)}
 
 
-_PREVIEW_HELP = "请先核对以下永久删除目标。要删除可说「确认删除」，要保留可说「取消删除」。"
+_PREVIEW_HELP = "永久擦除预览，等待确认。请核对以下目标。要删除可说「确认删除」，要保留可说「取消删除」。"
+
+
+def _preview_targets(raw: str) -> list[str]:
+    """拆分并验证用户显式填写的目标，引号里的标点保留。"""
+    parts = []
+    position = 0
+    while match := _BATCH_TARGET.match(raw, position):
+        part = match[0].strip()
+        target = _correction_target(part)
+        if not target:
+            break
+        parts.append(target)
+        position = match.end()
+        if position == len(raw):
+            return parts
+        position += 1
+    raise ValueError("请逐条给出要核对的编号、查找序号或文字，多个目标用顿号分开。")
+
+
+def _correction_preview(
+    store: MemoryStore, raw: str, state: dict[str, Any], path: Path, project_id: str | None, event_id: str,
+) -> dict[str, Any]:
+    """逐项绑定用户本轮提交的新原话及可独立核对的旧条版本。"""
+    details = {}
+    replacements = []
+    position = 0
+    while match := _BATCH_EDIT.match(raw, position):
+        request = match_memory_request(match[0].strip())
+        if request is None or request.action != "fix" or not request.target or not request.content:
+            break
+        if (index := _ref_index(request.target)) is not None:
+            detail = _selected_detail(store, state, project_id, index)
+        else:
+            candidates, approximate = _correction_candidates(store, request.target, project_id)
+            if approximate or len(candidates) != 1:
+                raise ValueError("有纠正目标无法唯一核对。请先查找并使用编号、查找序号或明确的旧内容。")
+            detail = _detail(store, candidates[0].id, project_id)
+        if detail.memory.status not in _ACTIVE or (detail.expires_at is not None and detail.expires_at <= time.time()):
+            raise ValueError("批量纠正只接受当前有效的记忆。请重新查找。")
+        if detail.memory.id in details:
+            raise ValueError("同一条记忆在一批里只能指定一个新版本。")
+        details[detail.memory.id] = detail
+        replacements.append(request.content)
+        position = match.end()
+        if position == len(raw):
+            if not 2 <= len(details) <= _MAX_CANDIDATES:
+                break
+            _write_turn(path, {
+                "kind": "correction_preview", "project_id": project_id, "expires_at": int(time.time()) + PREVIEW_TTL,
+                "items": [[mid, target.revision] for mid, target in details.items()],
+                "replacements": replacements, "source_event": event_id, "library_binding": store._maintenance_binding(),
+            })
+            return {
+                "status": "correction_preview",
+                "message": "批量纠正预览，等待确认。核对后请另发「确认批量纠正」或「取消批量纠正」。",
+                "memories": [target.memory for target in details.values()], "replacements": replacements,
+            }
+        position += 1
+    raise ValueError("请逐条给出要改的目标和完整新内容，以分号分隔，每批可纠正 2 至 5 条。")
+
+
+def _confirm_correction(
+    store: MemoryStore, state: dict[str, Any], project_id: str | None, host: str, session_id: str,
+) -> dict[str, Any]:
+    details = [_selected_detail(store, state, project_id, index) for index in range(len(state["items"]))]
+    profile = ProfileStore(store.data_dir / config.PROFILE_FILENAME)
+    digests = [
+        profile.matching_digests(store.unshared_profile_phrases(
+            detail.memory.scope, (detail.memory.content, detail.memory.source_quote),
+        ))
+        for detail in details
+    ]
+    corrections = [
+        MemoryCorrection(detail.memory, str(uuid4()), content, embed_correction(content), detail.revision)
+        for detail, content in zip(details, state["replacements"], strict=True)
+    ]
+    if not store.fix_memory_batch(
+        corrections, host=host, source={"session_id": session_id, "message_id": state["source_event"]},
+    ):
+        raise ValueError(TARGET_CHANGED)
+    lines = [
+        f"已批量纠正 {len(corrections)} 条，旧版保留在历史。",
+        *[f"旧编号 {item.old.id} → 当前编号 {item.new_id}" for item in corrections],
+    ]
+    try:
+        for item, matched in zip(corrections, digests, strict=True):
+            profile.suppress(item.old.id, matched)
+    except OSError:
+        _LOGGER.exception("批量纠正已提交，部分旧画像遮盖未能核实")
+        lines.append("部分同源旧画像的显示状态未能核实，请在本机面板核对。")
+    return {"status": "correction_applied", "message": "\n".join(lines)}
+
+
+def _erase_preview(
+    store: MemoryStore, raw: str, state: dict[str, Any], path: Path, project_id: str | None,
+) -> dict[str, Any]:
+    targets = _preview_targets(raw)
+    details = {}
+    for target in targets:
+        if (index := _ref_index(target)) is not None:
+            if state.get("kind") in _CORRECTION_SELECTIONS:
+                raise ValueError("这些候选仅用于纠正。请为本轮操作重新查找目标。")
+            matches = [_selected_detail(store, state, project_id, index)]
+        elif _CORRECTION_ID.fullmatch(target):
+            matches = [
+                _detail(store, memory.id, project_id) for memory in store.visible_memories(project_id)
+                if memory.id.casefold() == target.casefold() or memory.id[:8].casefold() == target.casefold()
+            ]
+            if len(matches) != 1:
+                raise ValueError(_NOT_FOUND)
+        else:
+            matches = [
+                _detail(store, memory.id, project_id)
+                for memory in store.memories_containing((target,), project_id=project_id)
+            ]
+        if not matches:
+            if len(targets) == 1:
+                return _offer_preview(path, project_id)
+            raise ValueError(_NOT_FOUND)
+        details.update((detail.memory.id, detail) for detail in matches)
+    if len(details) > _MAX_CANDIDATES:
+        return {"status": "candidates", "action": "erase",
+                "message": f"匹配到 {len(details)} 条，请缩小擦除范围再预览。"}
+    _write_turn(path, {
+        "kind": "preview", "project_id": project_id, "expires_at": int(time.time()) + PREVIEW_TTL,
+        "items": [[mid, detail.revision] for mid, detail in details.items()],
+        "library_binding": store._maintenance_binding(),
+    })
+    return {"status": "preview", "message": _PREVIEW_HELP, "memories": [detail.memory for detail in details.values()]}
 
 
 def _ref_index(target: str) -> int | None:
@@ -594,26 +861,80 @@ def _selected_detail(
     store: MemoryStore, state: dict[str, Any], project_id: str | None, index: int,
 ) -> ManagementDetail:
     items = state.get("items", [])
-    if (index == -1 and len(items) != 1) or (index >= 0 and index >= len(items)):
+    if (index == -1 and (len(items) != 1 or state.get("kind") in {"correction_candidates", "lookup_candidates"})) or (
+        index >= 0 and index >= len(items)
+    ):
         raise ValueError("上一轮没有可唯一确定的这条记忆。请先查找，再说第几条或具体文字。")
     memory_id, revision = items[index]
     detail = _detail(store, memory_id, project_id)
     if detail.revision != revision:
-        raise ValueError("上一轮的记忆已变化，请重新查找并核对。")
+        raise ValueError(TARGET_CHANGED)
     return detail
 
 
-def _remember(content: str, project_id: str | None, host: str, session_id: str, event_id: str) -> dict[str, Any]:
-    from March7.judge import RULE_PROJECT_IDENTITY_REQUIRED
-    from March7.server import last_extraction_failed, write_with_context
+def _remember(
+    store: MemoryStore, prompt: str, project_id: str | None, host: str, session_id: str, event_id: str,
+) -> dict[str, Any] | None:
+    from March7.diagnostics import write_rejection_message
+    from March7.judge import RULE_PROJECT_IDENTITY_REQUIRED, RememberWrite
+    from March7.llm import ENV_TIMEOUT_SECONDS, LLMError
+    from March7.server import last_extraction_failed, recognize_native_remember, write_with_context
 
-    result = write_with_context(
-        "用户：" + content, conversation_id=session_id, host=host, source_session_id=session_id,
-        source_message_id=event_id, project_id=project_id, attested_text=content,
-    )
+    already_processed = {"status": "duplicate", "message": "这条用户消息已处理，本轮没有新增。"}
+    if store.is_ingested(session_id, event_id):
+        return already_processed
+    # 入站同步等待，给模型重试与宿主回显留出时间。
+    os.environ.setdefault(ENV_TIMEOUT_SECONDS, "10")
+    try:
+        decision = recognize_native_remember(prompt)
+    except (config.ConfigError, LLMError) as exc:
+        _LOGGER.warning("本轮未能识别明确补记意图：%s", exc)
+        return None
+    if decision.action == "none":
+        return None
+    store.claim_conversation_operation(dialogue.source_key(host, session_id, prompt, event_id=event_id))
+    if decision.action in {"fix", "lookup"}:
+        if not store.claim_conversation_operation(_event_key(host, session_id, event_id)):
+            return already_processed
+        try:
+            target, replacement = _unquote(decision.target), _unquote(decision.replacement)
+            if not target:
+                return {"status": "needs_target", "message": "请指出要找的记忆。改写时请同时给出完整的新内容。"}
+            return _handle_natural(
+                store, MemoryRequest(decision.action, target, replacement), project_id=project_id,
+                host=host, session_id=session_id, event_id=event_id,
+            )
+        except ValueError as exc:
+            return {"status": "rejected", "message": str(exc)}
+        finally:
+            store.mark_ingested(session_id, event_id)
+
+    clear_conversation_turn(store.data_dir, host, session_id)
+    if decision.action == "clarify":
+        store.mark_ingested(session_id, event_id)
+        return {"status": "needs_target", "message": "请在一条消息里说清要补记的完整事实。"}
+
+    key = _event_key(host, session_id, event_id)
+    if not store.claim_conversation_operation(key):
+        return {"status": "duplicate", "message": "这个宿主操作正在处理或已经处理，本轮没有新增。"}
+    observation = RememberWrite()
+    try:
+        result = write_with_context(
+            "用户：" + decision.target, conversation_id=session_id, host=host, source_session_id=session_id,
+            source_message_id=event_id, project_id=project_id, attested_text=decision.target,
+            remember=observation, verbatim=True,
+        )
+    finally:
+        if not store.is_ingested(session_id, event_id):
+            store.release_conversation_operation(key)
+    if observation.already_processed:
+        return already_processed
     if last_extraction_failed():
         return {"status": "failed", "message": "补记失败，记忆判定服务没有完成，请稍后再试。"}
     if result.written_count or result.updated_l0_count:
+        if result.written_count:
+            _save_selection(store, _turn_path(store.data_dir, host, session_id), project_id,
+                            [memory.id for memory in result.written[:_MAX_CANDIDATES]], "selection")
         return {
             "status": "remembered",
             "message": f"已补记 {result.written_count} 条长期记忆，更新 {result.updated_l0_count} 项画像。",
@@ -621,7 +942,12 @@ def _remember(content: str, project_id: str | None, host: str, session_id: str, 
     if result.rejected:
         if any(item.rule == RULE_PROJECT_IDENTITY_REQUIRED for item in result.rejected):
             return {"status": "not_written", "message": "这条属于项目，本轮缺少可信项目身份。请核对目录后重新补记。"}
-        return {"status": "not_written", "message": "本轮未新增记忆。请查找原记录或核对待补记的事实。"}
+        reason = write_rejection_message(result.rejected[0].rule)
+        return {"status": "not_written", "message": f"本轮未新增记忆。{reason}"}
+    if observation.capped:
+        return {"status": "not_written", "message": "今日长期记忆写入已达上限，本轮没有新增。"}
+    if observation.deduped:
+        return {"status": "already_remembered", "message": "已有相同记忆，本轮没有新增。"}
     return {"status": "not_written", "message": "本轮没有新增记忆。可查找现有记录核对是否已记。"}
 
 
@@ -654,88 +980,330 @@ def _handle_natural(
     project_id: str | None, host: str, session_id: str, event_id: str,
 ) -> dict[str, Any]:
     path = _turn_path(store.data_dir, host, session_id)
+    action = request.action
+    _LOGGER.info("对话入站识别 host=%s action=%s", host, action)
+    if action == "status":
+        current = _read_turn(path)
+        if current.get("project_id") == project_id and current.get("kind") in {"selection", "lookup_candidates", *_CORRECTION_SELECTIONS}:
+            # 不改写快照，原到期时间及版本保持不变，也不覆盖并发轮次的选择。
+            return _library_read(store, request)
     state = _take_turn(path)
     proposal = None
     if state.get("kind") == "offer":
         proposal = _ticket_path(path, state["nonce"])
     if state.get("project_id") != project_id:
         state = {}
-    action = request.action
     try:
+        if action == "pause_injection":
+            if host not in {"workbuddy", "dsh"}:
+                return {
+                    "status": "injection_control_unavailable",
+                    "message": "这个宿主入口没有可控制的 March7 自动注入。"
+                               "宿主已有上下文仍可能包含此前的记忆，主动记忆工具仍可用。",
+                }
+            return {
+                "status": "injection_paused",
+                "message": "本轮已暂停 March7 自动注入，下一轮恢复常规行为。"
+                           "宿主已有上下文仍可能包含此前的记忆，主动记忆工具仍可用。",
+            }
         if action in {"diagnostics", "why_write", "why_recall"}:
             report = diagnostics.runtime_snapshot(store, project_id, host=host, session_id=session_id)
             mode = {"why_write": "write", "why_recall": "recall"}.get(action, "all")
             return {"status": "library_diagnostics", "message": diagnostics.explain_runtime(report, include=mode)}
         if action in {"status", "export", "receipt"}:
             return _library_read(store, request)
-        if action == "remember":
-            return _remember(request.content, project_id, host, session_id, event_id)
         if action == "cancel":
             if state.get("kind") not in {"preview", "offer"}:
                 raise ValueError("本会话没有可取消的删除预览。请核对当前库状态。")
             return {"status": "cancelled", "message": "已取消本会话的删除预览。"}
         if action == "offer_preview":
             return _offer_preview(path, project_id)
+        if action == "erase_preview":
+            return _erase_preview(store, request.target, state, path, project_id)
+        if action == "correction_preview":
+            return _correction_preview(store, request.target, state, path, project_id, event_id)
+        if action in {"correction_confirm", "correction_cancel"}:
+            if state.get("kind") != "correction_preview" or state["library_binding"] != store._maintenance_binding():
+                raise ValueError("本会话没有待确认的批量纠正预览。请重新核对目标。")
+            if action == "correction_cancel":
+                return {"status": "cancelled", "message": "已取消本次批量纠正，记忆未改动。"}
+            return _confirm_correction(store, state, project_id, host, session_id)
         if action == "confirm":
             if state.get("kind") == "offer" and proposal is not None:
                 state = _read_turn(proposal)
-            if state.get("kind") != "preview":
+            binding = state.get("library_binding")
+            if state.get("kind") != "preview" or (binding is not None and binding != store._maintenance_binding()):
                 raise ValueError("本会话没有待确认的删除预览。请先核对具体目标。")
-            detail = _selected_detail(store, state, project_id, -1)
-            return _erase(store, [detail.memory], project_id, expected_revisions={detail.memory.id: detail.revision})
-        return _handle_selection(store, request, state, path, project_id, host)
+            if request.target and len(state["items"]) != 1:
+                raise ValueError("刚才的预览包含多条。请重新预览你要删除的单条，再确认。")
+            details = [_selected_detail(store, state, project_id, index) for index in range(len(state["items"]))]
+            return _erase(
+                store, [detail.memory for detail in details], project_id,
+                expected_revisions={detail.memory.id: detail.revision for detail in details},
+            )
+        if action == "lookup_page":
+            listing = state.get("listing")
+            if listing is None:
+                raise ValueError("本会话没有可翻页的查找结果。请先查找或浏览记忆。")
+            page = listing["page"] + (1 if request.target == "下一页" else -1)
+            return _lookup_page(store, path, project_id, listing, page)
+        if action in {"lookup", "history_lookup", "browse"}:
+            return _read_lookup(store, request, path, project_id, state)
+        return _handle_selection(store, request, state, path, project_id, host, session_id, event_id)
     finally:
         if proposal is not None:
             proposal.unlink(missing_ok=True)
 
 
+def _lookup_page(
+    store: MemoryStore, path: Path, project_id: str | None, listing: dict[str, Any], page: int,
+) -> dict[str, Any]:
+    ids = listing["ids"]
+    start = (page - 1) * _MAX_CANDIDATES
+    if not 0 <= start < len(ids):
+        if "page" in listing:
+            result = _lookup_page(store, path, project_id, listing, listing["page"])
+            return {**result, "message": "已经到列表边界。" + result["message"]}
+        return {"status": "not_found", "message": "这一页没有记忆。请从第 1 页开始浏览或打开记忆面板。"}
+    selected = ids[start:start + _MAX_CANDIDATES]
+    due = store.lookup_due_ids()
+    kind = listing["kind"]
+    memories = _save_selection(store, path, project_id, selected, kind, listing={**listing, "page": page})
+    memories = [
+        m.model_copy(update={"status": MemoryStatus.ARCHIVED}) if m.id in due and m.status in _ACTIVE else m
+        for m in memories
+    ]
+    remaining = len(ids) - start - len(selected)
+    message = (
+        f"{listing['message']}第 {page} 页，显示 {len(selected)} 条，后面还有 {remaining} 条。"
+        "可按本页序号选择，或说「打开记忆面板」核对完整记录。"
+    )
+    if remaining:
+        message += "说「下一页」继续。"
+    if page > 1:
+        message += "说「上一页」返回。"
+    return {
+        "status": "candidates" if kind == "correction_candidates" or len(ids) > 1 else "found",
+        "memories": memories, "remaining": remaining, "message": message,
+    }
+
+
+def _coverage_message(mode: str) -> str:
+    if mode in {"timeout", "busy", "unavailable"}:
+        reason = {"timeout": "语义查找超时", "busy": "语义查找繁忙", "unavailable": "向量不可用"}[mode]
+        return f"{reason}，本轮仅按词面查找。"
+    if mode == "partial":
+        return "部分记录缺少向量，本轮语义查找仅覆盖有向量的记录。"
+    return ""
+
+
+def _read_lookup(
+    store: MemoryStore, request: MemoryRequest, path: Path, project_id: str | None, state: dict[str, Any],
+) -> dict[str, Any]:
+    history = request.action == "history_lookup"
+    due = store.lookup_due_ids()
+    current, older = [], []
+    for memory in store.visible_memories(project_id):
+        (current if memory.status in _ACTIVE and memory.id not in due else older).append(memory)
+    target = request.target
+    if request.literal_target and any(_includes_lookup_text(m, request.literal_target) for m in current):
+        if any(_includes_lookup_text(m, target) for m in older):
+            return {
+                "status": "needs_target",
+                "message": "这个说法既可查当前专名，也可查相关历史。"
+                "请给专名加引号，或在「查找历史」后加空格再写主题。",
+            }
+        target = request.literal_target
+        history = False
+    mode = "lexical"
+    historical_hit = False
+    if request.action == "browse":
+        matches = sorted(current, key=lambda m: (-m.created_at, m.id))
+        message = "以下是当前范围内的长期记忆。用户画像可在面板另行查看。"
+        empty = "当前范围没有可浏览的长期记忆。"
+    else:
+        index = _ref_index(target)
+        if index is not None:
+            if state.get("kind") in _CORRECTION_SELECTIONS:
+                raise ValueError("这些候选仅用于纠正。请为本轮操作重新查找目标。")
+            target = _selected_detail(store, state, project_id, index).memory.id
+        when = _DATE_LOOKUP.fullmatch(target)
+        if when:
+            try:
+                day = date(int(when[1]), int(when[2] or when[4]), int(when[3] or when[5]))
+            except ValueError as exc:
+                raise ValueError("这个日期无效，请输入有效的年月日。") from exc
+
+        def matches_target(memory: Memory) -> bool:
+            if index is not None:
+                return memory.id == target
+            if when:
+                return datetime.fromtimestamp(memory.created_at).date() == day
+            if _CORRECTION_ID.fullmatch(target):
+                return target.casefold() in {memory.id.casefold(), memory.id[:8].casefold()}
+            return _includes_lookup_text(memory, target)
+
+        pool = older if history else current
+        matches = [memory for memory in pool if matches_target(memory)]
+        historical_hit = not history and not matches and any(map(matches_target, older))
+        if not matches and not historical_hit and index is None and not when and not _CORRECTION_ID.fullmatch(target):
+            found = lookup_read_only(store, target, {memory.id for memory in pool})
+            matches, mode = found.memories, found.mode
+        scope = "当前范围的历史记忆" if history else "当前范围的有效记忆"
+        message = (
+            f"在{scope}中找到了以下记录。" if mode == "lexical"
+            else f"{scope}中没有匹配完整查找文字的记录。以下是可能相关的结果，请按编号核对。"
+        )
+        empty = f"{scope}中没有匹配的记录。"
+    coverage = _coverage_message(mode)
+    if not matches:
+        if historical_hit:
+            empty += "只有历史记录与此条件匹配，请用「查找历史」核对。"
+        return {
+            "status": "not_found",
+            "message": empty + coverage + "可换个名称或打开记忆面板核对。",
+        }
+    listing = {
+        "ids": [m.id for m in matches], "history": history,
+        "kind": "selection" if mode == "lexical" else "lookup_candidates",
+        "message": message + coverage,
+    }
+    return _lookup_page(store, path, project_id, listing, int(request.content or "1"))
+
+
+def _includes_lookup_text(memory: Memory, text: str) -> bool:
+    return any(text in value for value in (
+        memory.content, memory.source_quote or "", memory.trigger_text or "", memory.slug or "",
+    ))
+
+
 def _handle_selection(
     store: MemoryStore, request: MemoryRequest, state: dict[str, Any], path: Path, project_id: str | None,
-    host: str,
+    host: str, session_id: str, event_id: str,
 ) -> dict[str, Any]:
-    store.archive_due_memories()
     action = request.action
+    if action == "fix" and not request.target:
+        message = "请在这条消息里给出要改的条目编号或明确的旧内容。"
+        if not request.content:
+            message += "请同时给出完整的新内容。"
+        return {"status": "needs_target", "message": message}
+    store.archive_due_memories()
+    suggestions = False
+    coverage = ""
     index = _ref_index(request.target)
+    if action == "fix" and _RECENT_CORRECTION_TARGET.fullmatch(request.target):
+        index = -1
     if index is not None:
+        if action != "fix" and state.get("kind") in _CORRECTION_SELECTIONS:
+            raise ValueError("这些候选仅用于纠正。请为本轮操作重新查找目标。")
         detail = _selected_detail(store, state, project_id, index)
         candidates = [detail.memory]
     else:
-        candidates = store.memories_containing((request.target,), project_id=project_id)
-        if action in {"lookup", "fix", "archive"}:
+        if action == "fix":
+            candidates, suggestions = _correction_candidates(store, request.target, project_id)
+            if not candidates and not _CORRECTION_ID.fullmatch(request.target):
+                eligible = {m.id for m in store.visible_memories(project_id) if m.status in _ACTIVE}
+                found = lookup_read_only(store, request.target, eligible)
+                candidates, suggestions = found.memories, bool(found.memories)
+                coverage = _coverage_message(found.mode)
+        else:
+            candidates = store.memories_containing((request.target,), project_id=project_id)
+        if action in {"fix", "archive"}:
             candidates = [memory for memory in candidates if memory.status in _ACTIVE]
         elif action == "restore":
             candidates = [memory for memory in candidates if memory.status == MemoryStatus.ARCHIVED]
-        elif action == "history_lookup":
-            candidates = [memory for memory in candidates if memory.status not in _ACTIVE]
+    if action == "fix":
+        _LOGGER.info("纠正目标核对 count=%d suggestions=%s reference=%s", len(candidates), suggestions, index is not None)
     if not candidates:
-        if action in {"erase", "preview"}:
+        if action == "erase":
             return _offer_preview(path, project_id)
-        return {"status": "not_found", "message": "当前可见记忆中没有匹配这段文字的记录。"}
-    if len(candidates) > _MAX_CANDIDATES:
-        return {"status": "candidates", "message": f"匹配到 {len(candidates)} 条，请补充关键词以缩小范围。"}
-    if len(candidates) > 1 or action in {"lookup", "history_lookup"}:
-        return {
-            "status": "candidates" if len(candidates) > 1 else "found",
-            "memories": _save_selection(store, path, project_id, [memory.id for memory in candidates], "selection"),
-            "message": "请按第几条或具体文字指定目标。" if len(candidates) > 1 else "找到了以下记忆。",
+        message = "当前可见记忆中没有匹配这段文字的记录。"
+        if action == "fix":
+            message += "可以先查找，再说「把第 1 条改成『完整的新内容』」，或者直接给出条目编号。"
+        return {"status": "not_found", "message": message + coverage}
+    if action == "fix" and (suggestions or len(candidates) > 1):
+        message = (
+            "找到可能相关的记忆，请用候选序号或编号重新指定目标，并提供完整新内容。"
+            if suggestions else "找到多条目标，请按本页序号或编号指定要纠正的一条。"
+        )
+        listing = {
+            "ids": [m.id for m in candidates], "history": False, "kind": "correction_candidates",
+            "message": message + coverage,
         }
-    if action == "preview":
+        return _lookup_page(store, path, project_id, listing, 1)
+    if len(candidates) > _MAX_CANDIDATES:
+        return {"status": "candidates", "action": action,
+                "message": f"匹配到 {len(candidates)} 条，请补充关键词以缩小范围。"}
+    if len(candidates) > 1:
+        message = "请按第几条或具体文字指定目标。"
+        if action == "erase":
+            message = "找到多个可能的擦除目标，记忆未改动。请指定单条，或说「预览擦除第 1 条、第 2 条」核对清单。"
         return {
-            "status": "preview", "message": _PREVIEW_HELP,
-            "memories": _save_selection(store, path, project_id, [candidates[0].id], "preview"),
+            "status": "candidates", "action": action,
+            "memories": _save_selection(store, path, project_id, [memory.id for memory in candidates], "selection"),
+            "message": message,
         }
     if index is None:
         detail = _detail(store, candidates[0].id, project_id)
         if _snapshot(detail.memory) != _snapshot(candidates[0]):
-            raise ValueError("目标已变化，请重新查找并核对。")
+            raise ValueError(TARGET_CHANGED)
     memory = detail.memory
+    if action == "fix" and not request.content:
+        if memory.status not in _ACTIVE:
+            raise ValueError("该记忆已失效，请指定当前有效的记忆。")
+        return {
+            "status": "needs_content",
+            "memories": _save_selection(store, path, project_id, [memory.id], "correction_target"),
+            "message": "已定位这条记忆。请补充完整的新内容，例如「把这条改成『……』」。",
+        }
     if action == "erase":
         return _erase(store, [memory], project_id, expected_revisions={memory.id: detail.revision})
     result = apply_memory_action(
         store, memory, action, content=request.content, expected_revision=detail.revision, host=host,
+        session_id=session_id, event_id=event_id,
     )
-    _save_selection(store, path, project_id, [result.get("memory_id", memory.id)], "selection")
+    if action == "fix":
+        _LOGGER.info("纠正已提交 host=%s", host)
+    try:
+        _save_selection(store, path, project_id, [result.get("memory_id", memory.id)], "selection")
+    except (OSError, ValueError, sqlite3.Error):
+        if action != "fix":
+            raise
+        _LOGGER.exception("操作已提交，未能续存记忆选择")
     return result
+
+
+def _correction_candidates(store: MemoryStore, target: str, project_id: str | None) -> tuple[list[Memory], bool]:
+    """只在可见的当前版本中找编号或文字。格式差异可忽略，有多个候选则交给用户选择。"""
+    active = [memory for memory in store.visible_memories(project_id) if memory.status in _ACTIVE]
+    if _CORRECTION_ID.fullmatch(target):
+        matches = [memory for memory in active if memory.id.casefold() == target.casefold()
+                   or memory.id[:8].casefold() == target.casefold()]
+        return matches, False
+
+    def normalized(value: str) -> str:
+        return re.sub(r"\s+", "", unicodedata.normalize("NFKC", value)).casefold().strip("。.!！")
+
+    key = normalized(target)
+    if not key:
+        return [], False
+    exact, partial = [], []
+    # 含正文引号的新写法用于指定完整旧文，片段相似只供核对。
+    allow_partial = not _QUOTES.search(target)
+    fields_by_id = {}
+    for memory in active:
+        fields = tuple(normalized(value) for value in (memory.content, memory.source_quote or ""))
+        fields_by_id[memory.id] = fields
+        if key in fields:
+            exact.append(memory)
+        elif allow_partial and any(key in value for value in fields):
+            partial.append(memory)
+    if exact or partial:
+        return exact or partial, False
+    # 近似结果仅用于展示。即使只有一个候选，也要用户另行指明。
+    close = set(get_close_matches(key, {field for fields in fields_by_id.values() for field in fields}, _MAX_CANDIDATES))
+    suggestions = [memory for memory in active if close.intersection(fields_by_id[memory.id])]
+    return suggestions, bool(suggestions)
 
 
 def _maintenance_command(
@@ -824,10 +1392,14 @@ def handle_user_command(
     store: MemoryStore, prompt: str, *, project_id: str | None,
     session_id: str | None = None, event_id: str | None = None, host: str | None = None,
     offer_dialogue: bool = False,
+    enable_remember: bool = False,
 ) -> dict[str, Any] | None:
     """处理从宿主入站事件取得的用户原话，供宿主回显结果。"""
     command = parse_user_command(prompt)
     request = match_memory_request(prompt) if command is None else None
+    if request is not None and request.action == "lookup_page" and host and session_id:
+        if not _read_turn(_turn_path(store.data_dir, host, session_id)).get("listing"):
+            request = None
     nonce = None
     if offer_dialogue and host and session_id and event_id:
         authorization = dialogue.decision(prompt) if command is None and request is None else None
@@ -845,7 +1417,7 @@ def handle_user_command(
             return {"status": "rejected", "message": str(exc)}
         except (OSError, RuntimeError, sqlite3.Error):
             _LOGGER.exception("宿主会话授权未完成")
-            return {"status": "failed", "message": "本轮未能核实操作，请重新核对。"}
+            return {"status": "failed", "message": ACTION_UNVERIFIED}
         if decision is not None:
             if batch is None and authorization is not None:
                 return {"status": "rejected", "message": "当前库和会话没有这张待确认的草稿。请核对编号或重新预览。"}
@@ -853,15 +1425,23 @@ def handle_user_command(
                 clear_conversation_turn(store.data_dir, host, session_id)
                 return _maintenance_result(batch, "个人" if batch.scope == "global" else "当前项目")
     if command is None and request is None:
+        if enable_remember and host and session_id and event_id and is_native_message_id(event_id):
+            try:
+                outcome = _remember(store, prompt, project_id, host, session_id, event_id)
+            except (OSError, RuntimeError, sqlite3.Error, ValueError):
+                _LOGGER.exception("原生补记未能完成")
+                return {"status": "failed", "message": "本轮未能核实补记结果，请核对后重试。"}
+            if outcome is not None:
+                return outcome
         if host and session_id:
             clear_conversation_turn(store.data_dir, host, session_id)
         return {"status": "dialogue_context", "context": nonce, "message": dialogue.hint(nonce)} if nonce else None
     maintenance_action = request is not None and request.action.startswith("maintenance_")
     replayable = request is not None and request.action in {"maintenance_apply", "maintenance_cancel"}
-    if host and session_id and event_id and not replayable:
-        if not store.claim_conversation_operation(_event_key(host, session_id, event_id)):
-            return {"status": "duplicate", "message": "这个宿主操作已处理。"}
     try:
+        if host and session_id and event_id and not replayable:
+            if not store.claim_conversation_operation(_event_key(host, session_id, event_id)):
+                return {"status": "duplicate", "message": "这个宿主操作已处理。"}
         if request is not None:
             if not host or not session_id or not event_id:
                 raise ValueError("宿主没有提供本轮用户消息来源。请使用本机面板。")
@@ -882,42 +1462,68 @@ def handle_user_command(
         return _manage_memory(store, action, selector, project_id)
     except ValueError as exc:
         return {"status": "rejected", "message": str(exc)}
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError, sqlite3.Error):
         _LOGGER.exception("对话记忆操作未能完成")
-        return {"status": "failed", "message": "操作未能核实完成。请在本机面板核对记忆或擦除回执。"}
+        return {"status": "failed", "message": ACTION_UNVERIFIED}
 
+def erase_verification_label(receipt: dict[str, Any]) -> str:
+    verification = receipt["verification"]
+    if verification.get("verdict") == "pending":
+        return "擦除待核验"
+    return "可自动检查范围内无残留" if verification.get("clean") else "检查发现残留或扫描失败"
 
 
 def render_user_result(result: dict[str, Any]) -> str:
     """宿主只回显操作结果。擦除正文不进入本轮的附加上下文。"""
     status = result["status"]
     if status == "erased":
-        checked = "可自动检查范围内无残留" if result["verification"]["clean"] else "检查发现残留或扫描失败"
+        checked = erase_verification_label(result)
         return (
             f"【March7 操作结果】擦除 {result['deleted']['memories']} 条，{checked}。"
             f"回执 {result['receipt_id']}。{result['honest_limits']}"
         )
     if status == "history":
-        from March7.injection import format_recall_context
+        from March7.injection import format_management_memory
 
         memory = Memory.model_validate(result["memory"])
-        content = format_recall_context([memory])
+        content = format_management_memory(memory)
         return f"【March7 历史查询】{memory.id}（{memory.status.value}）\n{content}"
     if result.get("memories"):
-        from March7.injection import format_recall_context
+        from March7.injection import INSTRUCTION_LIKE_MARK, format_management_memory, looks_like_instruction
 
+        replacements = result.get("replacements", [])
+        full_ids = status in {"preview", "correction_preview"}
         items = [
-            f"第 {index} 条（{'个人' if memory.scope == 'global' else '当前项目'}，{memory.status.value}）\n"
-            + format_recall_context([memory])
+            f"第 {index} 条（编号 {memory.id if full_ids else memory.id[:8]}，"
+            f"{'个人记忆' if memory.scope == 'global' else '当前项目记忆'}，"
+            f"{datetime.fromtimestamp(memory.created_at):%Y-%m-%d}，{memory.status.value}）\n"
+            + format_management_memory(memory)
             for index, memory in enumerate(result["memories"], 1)
         ]
+        for index, replacement in enumerate(replacements):
+            mark = INSTRUCTION_LIKE_MARK if looks_like_instruction(replacement) else ""
+            items[index] += f"\n拟改为（用户原话数据）：{mark}{json.dumps(replacement, ensure_ascii=False)}"
         return "【March7 操作结果】" + result["message"] + "\n" + "\n".join(items)
     return "【March7 操作结果】" + result.get("message", "已取消擦除。")
 
 
 def operation_reply_context(result: dict[str, Any]) -> str:
+    _LOGGER.info("对话宿主回显 status=%s", result["status"])
     if result["status"] == "dialogue_context":
         return result["message"]
+    if result["status"] in {"injection_paused", "injection_control_unavailable"}:
+        return render_user_result(result) + "\n请继续处理用户的任务，本轮避免调用记忆工具或使用此前收到的记忆。"
+    if result["status"].startswith("correction_"):
+        return render_user_result(result) + "\n请按实际状态转述。预览中的新内容请逐条完整展示。"
+    if result["status"] in {"preview", "preview_available"}:
+        return (
+            render_user_result(result) + "\n请照实转述永久擦除的目标和等待核对的状态。"
+            "仅在上文提供预览入口时可发起预览。确认或取消由用户另发。"
+        )
+    if result["status"] == "candidates" and result.get("action") == "erase":
+        return render_user_result(result) + "\n请照实转述擦除目标的核对步骤，等待用户指明目标。"
+    if result["status"] in {"cancelled", "archived", "restored", "rejected"}:
+        return render_user_result(result) + "\n请照实转述上面的操作结果。"
     if result["status"].startswith("maintenance_"):
         return (
             render_user_result(result)
@@ -937,4 +1543,5 @@ def operation_reply_context(result: dict[str, Any]) -> str:
         + "\n请按上面的实际结果回复用户。确认操作状态及目标，"
         "仅在本轮结果明确提供预览入口时可以查找并发起预览。"
         "若结果是失败、未写入、未找到或仅预览，请如实说明。"
+        "只有实际收到纠正成功回执才报告成功，勿改用补记、冲突裁决或永久擦除来代替。"
     )

@@ -51,6 +51,9 @@ def hint(nonce: str) -> str:
     )
 
 
-def source_key(host: str, session_id: str, prompt: str) -> str:
+def source_key(host: str, session_id: str, prompt: str, *, event_id: str | None = None) -> str:
     """用同一轮原话识别管理动作，避免 Stop 把它再当作待补记事实。"""
-    return sha256(json.dumps((host, session_id, prompt.strip()), ensure_ascii=False).encode("utf-8")).hexdigest()
+    parts = (host, session_id, prompt.strip())
+    if event_id is not None:
+        parts += (event_id,)
+    return sha256(json.dumps(parts, ensure_ascii=False).encode("utf-8")).hexdigest()

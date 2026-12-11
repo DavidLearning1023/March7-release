@@ -29,7 +29,6 @@ from _common import (  # noqa: E402 - 必须在 sys.path 调整之后导入
     apply_host_model_env,
     branch_user_messages,
     build_context,
-    build_turn_transcript,
     current_branch,
     elapsed_ms,
     install_stop_budget,
@@ -47,6 +46,7 @@ HOST_NAME = "workbuddy"
 def handle(payload: dict) -> None:
     """Stop 主流程：定位待处理的用户消息 → 写库 → 记水位线。"""
     session_id = str(payload.get("session_id") or "")
+    generation_id = str(payload.get("generation_id") or "")
     transcript_path = str(payload.get("transcript_path") or "")
     if not session_id:
         log_event("stop_skipped_no_session")
@@ -122,16 +122,23 @@ def handle(payload: dict) -> None:
             text = user_own_text(record).strip()
             if not message_id or not text:
                 continue
+            # 入站可能只有 generation_id。只对本分支最新消息按同一生成和原话对账。
+            if record is user_messages[-1] and generation_id and store.has_conversation_operation(
+                source_key(HOST_NAME, session_id, text, event_id=generation_id),
+            ):
+                if store.is_ingested(session_id, generation_id):
+                    store.mark_ingested(session_id, message_id)
+                continue
             if (parse_user_command(text) is not None or match_memory_request(text) is not None
                     or store.dialogue_handled(source_key(HOST_NAME, session_id, text))):
                 store.mark_ingested(session_id, message_id)
                 continue
             # 传**这一轮的对话转写**（用户那句话 + 紧随其后的助手回答），
             # 而不是单行残句——Judge 的提示词要的就是「对话转写」（T3 原设计）。
-            transcript = build_turn_transcript(record, branch)
+            transcript = "用户：" + text
             # 上文 = 本轮之前的 2 个用户轮（`ADR-0049` 决策 1）；会话第一句时为 `None`。
             # 为什么在钩子里拼而不是引擎里拼：只有钩子手里有整条分支（引擎只拿到转写串）。
-            context = build_context(record, branch)
+            context = build_context(record, branch, user_only=True)
             result = write_with_context(
                 transcript,
                 conversation_id=session_id,
@@ -143,6 +150,8 @@ def handle(payload: dict) -> None:
                 source_revision=None,
                 project_id=project_id,
                 context=context,
+                attested_text=text,
+                verbatim=True,
             )
             # ⚠️ **「没写进去」有两种完全不同的原因**（实测真机踩到）：
             #   ① Judge 判定这轮没有值得记的（正常）；

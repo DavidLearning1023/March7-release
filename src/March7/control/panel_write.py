@@ -13,7 +13,7 @@ import sqlite3
 import time
 from collections.abc import Callable
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -201,17 +201,23 @@ class Panel:
         fields(payload, {"section", "project", "id"})
         selection, _ = self.selection(payload, store)
         mid = string(payload, "id", 500)
-        item = self.target(store, mid, selection)
+        return self.render_detail(self.target(store, mid, selection), selection, token)
+
+    def render_detail(
+        self, item: ManagementDetail, selection: Selection, token: str, *,
+        message: str = "", previous_id: str = "",
+    ) -> str:
+        mid = item.memory.id
         deadline = int(now()) + SNAPSHOT_TTL
         signature = self._signature(token, selection, item, deadline, self._generation(mid))
         return view.panel_detail(
             item, {"section": selection.section, "project": selection.project, "id": mid},
-            f"{deadline}.{signature}", active=item.memory.status in ACTIVE,
-            archived=item.memory.status == MemoryStatus.ARCHIVED,
+            f"{deadline}.{signature}", data_dir=self.directory, active=item.memory.status in ACTIVE,
+            archived=item.memory.status == MemoryStatus.ARCHIVED, message=message, previous_id=previous_id,
         )
 
     def _check(self, store: MemoryStore, intent: Intent, token: str) -> ManagementDetail:
-        stale = PanelError("期限、作用域或这条记忆已变化，请重新打开详情核对。", HTTPStatus.CONFLICT)
+        stale = PanelError(conversation.TARGET_CHANGED, HTTPStatus.CONFLICT)
         try:
             deadline, signature = intent.snapshot.split(".", 1)
             expires = int(deadline)
@@ -272,10 +278,10 @@ class Panel:
             ticket: preview for ticket, preview in session.previews.items() if preview[0] > now()
         }
         if not self.reminders().get(action, True):
-            return self.apply(store, intent, item)
+            return self.apply(store, intent, item, token)
         ticket = secrets.token_urlsafe(32)
         session.previews[ticket] = (now() + CONFIRM_TTL, intent)
-        return view.preview(action, item.memory, text, ticket)
+        return view.preview(action, item.memory, text, ticket, self.directory)
 
     def confirm(
         self, payload: dict[str, Any], store: MemoryStore, token: str, session: Session, *, cancel: bool,
@@ -286,35 +292,42 @@ class Panel:
             raise PanelError("确认已使用、已取消或已过期，请重新核对。", HTTPStatus.CONFLICT)
         intent = record[1]
         if cancel:
-            return view.notice("已取消操作", "previous-detail")
-        return self.apply(store, intent, self._check(store, intent, token))
+            try:
+                item = self.target(store, intent.target, intent.selection)
+            except PanelError:
+                return view.notice("已取消操作。该条目已变动，请返回列表核对。")
+            return self.render_detail(item, intent.selection, token, message="已取消操作，未提交更改。")
+        return self.apply(store, intent, self._check(store, intent, token), token)
 
-    def apply(self, store: MemoryStore, intent: Intent, item: ManagementDetail) -> str:
+    def apply(self, store: MemoryStore, intent: Intent, item: ManagementDetail, token: str) -> str:
         try:
             if intent.action == "erase":
                 result = conversation._erase(
                     store, [item.memory], intent.selection.project or None,
                     expected_revisions={intent.target: item.revision},
                 )
-                output = view.notice("已擦除这条记忆") + view.receipt_view(result)
             else:
                 result = conversation.apply_memory_action(
                     store, item.memory, intent.action, content=intent.text, expected_revision=item.revision,
                 )
-                output = view.notice(result["message"])
-                if intent.action == "fix":
-                    output += (
-                        f'<div class="actions"><button data-go="detail" data-id="{view.e(result["memory_id"])}" '
-                        f'data-section="{intent.selection.section}" data-project="{view.e(intent.selection.project)}">'
-                        '查看新版本</button><button data-go="detail" '
-                        f'data-id="{view.e(intent.target)}" data-section="history" '
-                        f'data-project="{view.e(intent.selection.project)}">查看旧版本</button></div>'
-                    )
         except ValueError as exc:
             logger.info("面板单条操作因状态变化或输入无效而停止（%s）", intent.action)
-            raise PanelError("无法完成这次操作，请重新核对目标状态和输入。", HTTPStatus.CONFLICT) from exc
+            raise PanelError(conversation.TARGET_CHANGED, HTTPStatus.CONFLICT) from exc
         self.generations[intent.target] = (now() + SNAPSHOT_TTL, intent.generation + 1)
-        return output
+        if intent.action == "erase":
+            return view.notice("已擦除这条记忆") + view.receipt_view(result)
+        mid = result.get("memory_id", intent.target)
+        updated = store.management_detail(mid)
+        if updated is None or updated.memory.scope != intent.selection.scope:
+            return view.notice(result["message"] + " 当前条目已变动，请返回列表核对。")
+        section = (
+            ("project" if intent.selection.project else "personal")
+            if updated.memory.status in ACTIVE else "history"
+        )
+        return self.render_detail(
+            updated, replace(intent.selection, section=section), token, message=result["message"],
+            previous_id=intent.target if intent.action == "fix" else "",
+        )
 
     def switch(self, payload: dict[str, Any]) -> dict[str, str]:
         from March7.control.panel_launcher import open_panel
@@ -417,7 +430,7 @@ class Panel:
             if route == "profile":
                 fields(payload, set())
                 profile = ProfileStore(self.directory / config.PROFILE_FILENAME).recall_view()
-                return view.profile_view(profile.model_dump())
+                return view.profile_view(profile.model_dump(), self.directory)
             if route == "receipts":
                 fields(payload, set())
                 receipts = []
@@ -427,7 +440,9 @@ class Panel:
                         receipt = delete_receipt.load_receipt(receipt_id, self.directory)
                         if receipt is not None:
                             receipts.append(receipt)
-                return "<h2>擦除回执</h2>" + (
+                return view.page_heading(
+                    "擦除回执", "核对永久擦除的条数、验证结果与覆盖范围。回执只保留核验信息。", self.directory,
+                ) + (
                     '<div class="results">' + "".join(view.receipt_view(r) for r in receipts) + "</div>"
                     if receipts else '<p class="card">还没有擦除回执。</p>'
                 )
@@ -439,7 +454,12 @@ class Panel:
                     selected = payload.get("project")
                     project_id = selected if isinstance(selected, str) and selected in store.management_projects() else None
                     report = diagnostics.runtime_snapshot(store, project_id)
-                    return '<h2>记忆诊断</h2><p class="card">' + view.e(diagnostics.explain_runtime(report)) + '</p>'
+                    return (
+                        view.page_heading(
+                            "记忆诊断", "核对当前库、项目范围与最近的写入或召回状态。", self.directory,
+                        )
+                        + '<p class="card">' + view.e(diagnostics.explain_runtime(report)) + '</p>'
+                    )
                 store.archive_due_memories()
                 if route == "list":
                     return self.listing(payload, store)
@@ -573,7 +593,7 @@ def make_handler(data_dir: Path, launch_key: str) -> type[BaseHTTPRequestHandler
                 return
             except (OSError, sqlite3.Error, RuntimeError, ValueError) as exc:
                 logger.error("本机面板操作失败（%s）", type(exc).__name__)
-                self._send(HTTPStatus.SERVICE_UNAVAILABLE, "这次操作未能完整确认。请先核对列表与擦除回执，再决定是否重试。")
+                self._send(HTTPStatus.SERVICE_UNAVAILABLE, conversation.ACTION_UNVERIFIED)
                 return
             self._send(HTTPStatus.OK, response, "text/html")
 

@@ -72,6 +72,17 @@ class ManagementDetail:
     revision: str
 
 
+@dataclass(frozen=True)
+class MemoryCorrection:
+    """整理确认时核对的旧版本及准备入库的新内容。"""
+
+    old: Memory
+    new_id: str
+    content: str
+    embedding: list[float]
+    expected_revision: str | None
+
+
 _MANAGEMENT_ROW = (
     "SELECT m.rowid AS management_rowid, m.*, s.source_json, e.expires_at "
     "FROM memories m LEFT JOIN memory_sources s ON s.memory_id = m.id "
@@ -1328,56 +1339,66 @@ class MemoryStore:
         self, old: Memory, new_id: str, content: str, embedding: list[float], *,
         expected_revision: str | None = None,
         host: str | None = None,
+        source: dict[str, str | None] | None = None,
     ) -> bool:
         """将确认时的活跃旧条标为失效，并原子写入用户手动提供的新条。
 
         目标不存在、已失效或状态、正文、作用域等已变化时返回 False。旧条的检索投影和
         来源仍可用于历史与删除审计，活跃召回按状态过滤。
         """
-        if old.status not in (MemoryStatus.ACTIVE, MemoryStatus.AGING):
-            return False
-        new = Memory(
-            id=new_id,
-            content=content,
-            source_quote=content,
-            scope=old.scope,
-            host=host,
-            created_at=int(time.time()),
+        return self.fix_memory_batch(
+            [MemoryCorrection(old, new_id, content, embedding, expected_revision)], host=host, source=source,
         )
+
+    def fix_memory_batch(
+        self, corrections: list[MemoryCorrection], *, host: str | None = None,
+        source: dict[str, str | None] | None = None,
+    ) -> bool:
+        """在同一写事务核对整批版本并写入新版本；任一条失败就整批回滚。"""
+        if not corrections or any(
+            item.old.status not in (MemoryStatus.ACTIVE, MemoryStatus.AGING) for item in corrections
+        ):
+            return False
+        created_at = int(time.time())
+        new_memories = [
+            Memory(id=item.new_id, content=item.content, source_quote=item.content, scope=item.old.scope,
+                   host=host, source_conversation_id=source.get("session_id") if source else None,
+                   created_at=created_at)
+            for item in corrections
+        ]
         # 独立连接防止同一个 store 上的其他写入意外提交这笔事务。
         with closing(self._open_connection()) as conn, conn:
             if self._vec_ready and not self._load_vec_extension(conn):
                 raise RuntimeError("无法在纠正连接加载向量索引")
             conn.execute("BEGIN IMMEDIATE")
-            if expected_revision is not None and not self._management_matches(conn, old.id, expected_revision):
+            if any(
+                item.expected_revision is not None
+                and not self._management_matches(conn, item.old.id, item.expected_revision)
+                for item in corrections
+            ):
                 return False
-            updated = conn.execute(
-                "UPDATE memories SET status = ? "
-                "WHERE id = ? AND status = ? AND content = ? AND scope = ? AND created_at = ?",
-                (
-                    MemoryStatus.SUPERSEDED.value,
-                    old.id,
-                    old.status.value,
-                    old.content,
-                    old.scope,
-                    old.created_at,
-                ),
-            )
-            if updated.rowcount != 1:
-                return False
+            for item, new in zip(corrections, new_memories, strict=True):
+                old = item.old
+                updated = conn.execute(
+                    "UPDATE memories SET status = ? "
+                    "WHERE id = ? AND status = ? AND content = ? AND scope = ? AND created_at = ?",
+                    (MemoryStatus.SUPERSEDED.value, old.id, old.status.value, old.content, old.scope, old.created_at),
+                )
+                if updated.rowcount != 1:
+                    conn.rollback()
+                    return False
+                self._supersede_claims(conn, old.id, ClaimStatus.SUPERSEDED)
+                self._insert_memory(conn, new, item.embedding)
+                # 事实纠正沿用原适用期限；旧条的时效记录保留用于核对。
+                conn.execute(
+                    "INSERT INTO memory_expiries(memory_id, expires_at) "
+                    "SELECT ?, expires_at FROM memory_expiries WHERE memory_id = ?",
+                    (new.id, old.id),
+                )
+                self._attach_source(conn, new.id, {**(source or {}), "quote": item.content})
 
-            self._supersede_claims(conn, old.id, ClaimStatus.SUPERSEDED)
-            self._insert_memory(conn, new, embedding)
-            # 事实纠正沿用原适用期限；旧条的时效记录保留用于核对。
-            conn.execute(
-                "INSERT INTO memory_expiries(memory_id, expires_at) "
-                "SELECT ?, expires_at FROM memory_expiries WHERE memory_id = ?",
-                (new.id, old.id),
-            )
-            # 命令行输入是本次原话，宿主会话标识只属于旧条。
-            self._attach_source(conn, new.id, {"quote": content})
-
-        self._log_memory_insert(new)
+        for new in new_memories:
+            self._log_memory_insert(new)
         return True
 
     def get_memory(self, memory_id: str) -> Memory | None:
@@ -1435,6 +1456,18 @@ class MemoryStore:
             return
         with closing(self._open_connection()) as conn, conn:
             conn.execute(f"UPDATE memories SET status = 'archived' WHERE id IN ({due})", (now,))
+
+    def lookup_due_ids(self) -> set[str]:
+        """只读查找按到期时间显示历史，不改写生命周期。"""
+        return {row[0] for row in self._conn.execute(
+            "SELECT memory_id FROM memory_expiries WHERE expires_at <= ?", (int(time.time()),),
+        )}
+
+    def lookup_vector_ids(self) -> set[str]:
+        """返回已有向量的编号，用来说明主动查找的向量覆盖。"""
+        if not self.vec_ready:
+            return set()
+        return {row[0] for row in self._conn.execute("SELECT memory_id FROM memories_vec")}
 
     def touch(self, memory_id: str) -> None:
         """召回后更新 access_count += 1 与 last_accessed_at = now（为 M3 激活度预埋）。"""
@@ -2222,7 +2255,8 @@ class MemoryStore:
         return [_row_to_memory(r) for r in rows]
 
     def fts_search_any(
-        self, text: str, limit: int = 20, *, eligible: Callable[[Memory], bool] | None = None
+        self, text: str, limit: int = 20, *, eligible: Callable[[Memory], bool] | None = None,
+        read_only: bool = False,
     ) -> list[Memory]:
         """多词 **OR** 检索：把 `text` 切成 token，**任一命中**即返回。
 
@@ -2249,13 +2283,15 @@ class MemoryStore:
         # 长 token 优先（信息量更大）；只取前 16 个，避免 OR 表达式过长拖慢匹配
         picked = sorted(tokens, key=len, reverse=True)[:16]
         expression = " OR ".join(f'"{token}"' for token in picked)
-        self.archive_due_memories()
+        if not read_only:
+            self.archive_due_memories()
         return self._fts_search(expression, limit, eligible)
 
     # ---- 两路检索原语（retriever.py 负责融合） ----
 
     def fts_search(
-        self, query: str, limit: int = 20, *, eligible: Callable[[Memory], bool] | None = None
+        self, query: str, limit: int = 20, *, eligible: Callable[[Memory], bool] | None = None,
+        read_only: bool = False,
     ) -> list[Memory]:
         """FTS5 BM25 全文检索 top-limit（§3.3 管线的第一路）。
 
@@ -2268,7 +2304,8 @@ class MemoryStore:
         if not fts_query:
             logger.debug("FTS 查询 %r 投影为空，跳过检索", query)
             return []
-        self.archive_due_memories()
+        if not read_only:
+            self.archive_due_memories()
         return self._fts_search(fts_query, limit, eligible)
 
     def _fts_search(
@@ -2290,6 +2327,7 @@ class MemoryStore:
         self, embedding: list[float], limit: int = 20, *,
         eligible: Callable[[Memory], bool] | None = None,
         max_distance: float | None = None,
+        read_only: bool = False,
     ) -> list[Memory]:
         """sqlite-vec 向量近邻检索 top-limit（§3.3 管线的第二路）。
 
@@ -2302,7 +2340,8 @@ class MemoryStore:
         """
         if not self._vec_ready:
             raise RuntimeError("sqlite-vec 未就绪：向量检索不可用（请用完整环境运行）。")
-        self.archive_due_memories()
+        if not read_only:
+            self.archive_due_memories()
         encoded = self._serialize_embedding(embedding)
         if eligible is None and max_distance is None:
             rows = self._vector_knn(encoded, limit)
@@ -2362,6 +2401,17 @@ class MemoryStore:
                 "ON CONFLICT(event_key) DO NOTHING", (event_key, int(time.time())),
             )
         return cur.rowcount == 1
+
+    def has_conversation_operation(self, event_key: str) -> bool:
+        """检查一个具体宿主事件的持久处理标记。"""
+        return self._conn.execute(
+            "SELECT 1 FROM conversation_operations WHERE event_key = ?", (event_key,),
+        ).fetchone() is not None
+
+    def release_conversation_operation(self, event_key: str) -> None:
+        """本轮未完成补记时，允许宿主重送同一个事件。"""
+        with closing(self._open_connection()) as conn, conn:
+            conn.execute("DELETE FROM conversation_operations WHERE event_key = ?", (event_key,))
 
     def allows_session_project(self, host: str, session_id: str, project_id: str | None) -> bool:
         """原子登记首个可信项目。已有会话换项目时需明确覆盖或新开会话。"""

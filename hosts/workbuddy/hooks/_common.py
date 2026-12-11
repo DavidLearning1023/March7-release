@@ -605,6 +605,7 @@ def build_context(
     branch: list[dict[str, Any]],
     *,
     turns: int = CONTEXT_TURNS,
+    user_only: bool = False,
 ) -> str | None:
     """本轮**之前**的 `turns` 个用户轮（含各自紧随的助手回答），拼成上文。
 
@@ -645,7 +646,10 @@ def build_context(
     if not prior_users:
         return None
     # 每轮用 build_turn_transcript 拼（它自己会在整条 branch 里找紧随的助手回答）
-    blocks = [build_turn_transcript(rec, branch) for rec in prior_users[-turns:]]
+    blocks = [
+        "用户：" + user_own_text(rec).strip() if user_only else build_turn_transcript(rec, branch)
+        for rec in prior_users[-turns:]
+    ]
     return "\n".join(blocks)
 
 

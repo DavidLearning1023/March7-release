@@ -181,7 +181,7 @@ def pick_new_message(messages: object, *, already_seen: list[str]) -> str:
     if not isinstance(messages, list) or not messages:
         return ""
     for raw in reversed(messages):
-        text = str(raw or "").strip()
+        text = raw.strip() if isinstance(raw, str) else ""
         if text:
             return text
     return ""
@@ -217,8 +217,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if match_open_request(user_text):
             return 0
-        request = match_memory_request(user_text)
-        if parse_user_command(user_text) is not None or (request is not None and request.action != "remember"):
+        if parse_user_command(user_text) is not None or match_memory_request(user_text) is not None:
             return 0
 
         data_dir = _resolve_data_dir(args)
@@ -261,6 +260,8 @@ def main(argv: list[str] | None = None) -> int:
                 # ② 与载荷 cwd 比对，提示可能的 resume 漂移（§3.1）。
                 project_id=project_id,
                 context=None,  # notify 只给这一轮，没有上文；不编造
+                attested_text=user_text,
+                verbatim=True,
             )
         finally:
             store.close()

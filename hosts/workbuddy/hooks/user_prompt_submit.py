@@ -438,16 +438,16 @@ def handle(payload: dict) -> None:
             )
             store.put_project(digest, project_id)
         if session_id and native:
-            from March7.control.conversation import handle_user_command, match_memory_request, operation_reply_context
+            from March7.control.conversation import handle_user_command, operation_reply_context
 
-            request = match_memory_request(prompt)
-            if request is not None and request.action == "remember":
+            if event_id:
                 apply_host_model_env()
 
             result = handle_user_command(
                 store, prompt, project_id=project_id, session_id=session_id, host="workbuddy",
                 event_id=event_id,
                 offer_dialogue=True,
+                enable_remember=True,
             )
             if result is not None and result["status"] == "dialogue_context":
                 dialogue_context = operation_reply_context(result)

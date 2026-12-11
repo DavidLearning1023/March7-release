@@ -50,6 +50,7 @@ CONCLUSION_FAILED = "failed"
 CONCLUSION_CAPPED = "capped"
 CONCLUSION_REJECTED = "rejected"
 CONCLUSION_WRITTEN = "written"
+CONCLUSION_DEDUPED = "deduped"
 CONCLUSION_EMPTY = "empty"
 CONCLUSION_DRIFT = "drift"
 """第六档（S14）：这一轮**记到了可疑的项目**里。
@@ -126,7 +127,7 @@ def _safe_reason(raw: Any) -> str:
 
 
 def classify_row(row: dict[str, Any]) -> WhyEntry:
-    """把一行账本判成五档之一（纯函数，判定优先级照 `ADR-0058` 决策 1）。
+    """按 ADR-0058 的优先级解释账本，另标明近义加固和项目漂移。
 
     Args:
         row: `writes-*.jsonl` 的一行。
@@ -139,6 +140,7 @@ def classify_row(row: dict[str, Any]) -> WhyEntry:
     capped = bool(row.get("capped"))
     written = _as_int(row.get("written"))
     rejected = _as_int(row.get("rejected"))
+    deduped = _as_int(row.get("deduped"))
     project_rejected = _as_int(row.get("project_rejected"))
 
     # 事件行（不是管线行）：`ADR-0067` 允许账本里出现 `event` 行，
@@ -172,6 +174,8 @@ def classify_row(row: dict[str, Any]) -> WhyEntry:
         )
     if written > 0:
         return WhyEntry(ts=ts, conclusion=CONCLUSION_WRITTEN, count=written)
+    if deduped:
+        return WhyEntry(ts=ts, conclusion=CONCLUSION_DEDUPED, count=deduped)
     return WhyEntry(ts=ts, conclusion=CONCLUSION_EMPTY)
 
 
@@ -246,6 +250,8 @@ def _describe(entry: WhyEntry) -> str:
     """一轮 → 一句中文。**不带任何账本里的自由文本**。"""
     if entry.conclusion == CONCLUSION_WRITTEN:
         return "写入 %d 条 ✓" % entry.count
+    if entry.conclusion == CONCLUSION_DEDUPED:
+        return f"已有 {entry.count} 条相同记忆，本轮没有新增。"
     if entry.conclusion == CONCLUSION_DRIFT:
         if entry.detail == "project_blocked":
             return "项目身份与会话不一致，已暂停本轮操作。请核对目录、显式指定项目或新开会话。"
@@ -267,7 +273,11 @@ def _describe(entry: WhyEntry) -> str:
     if entry.conclusion == CONCLUSION_REJECTED:
         if entry.detail == "project_identity_required":
             return f"{entry.count} 条项目记忆缺少项目身份，已拒写。请核对目录后重试。"
-        which = f"判为「{entry.detail}」" if entry.detail else "被硬过滤拒收"
+        from March7.diagnostics import write_rejection_message
+
+        which = write_rejection_message(entry.detail)
+        if entry.detail:
+            which += f"［{entry.detail}］"
         return "没写入 —— %s（共 %d 条）" % (which, entry.count)
     return "没写入 —— %s" % _EMPTY_HINT
 
@@ -316,6 +326,7 @@ def render_for_dir(
 
 __all__ = [
     "CONCLUSION_CAPPED",
+    "CONCLUSION_DEDUPED",
     "CONCLUSION_DRIFT",
     "CONCLUSION_EMPTY",
     "CONCLUSION_FAILED",

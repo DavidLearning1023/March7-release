@@ -286,6 +286,7 @@ def main(argv: list[str]) -> int:
                         store, prompt, project_id=project_id, session_id=session_id,
                         event_id=message_id, host="dsh",
                         offer_dialogue=args.dialogue,
+                        enable_remember=True,
                     )
                     if message_id else None
                 )
@@ -295,7 +296,8 @@ def main(argv: list[str]) -> int:
                 elif result is not None:
                     text = operation_reply_context(result)
                     if args.mode == MODE_SOURCE:
-                        text = "operation:" + text
+                        prefix = "operation:batch-correction:" if result["status"] == "correction_preview" else "operation:"
+                        text = prefix + text
                 elif args.mode == MODE_SOURCE:
                     text = "ok" if attest_message(store, session_id, message_id, project_id, prompt) else ""
                 else:
